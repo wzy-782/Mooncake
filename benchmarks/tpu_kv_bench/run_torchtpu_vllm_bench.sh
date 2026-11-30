@@ -24,8 +24,9 @@
 #   benchmarks/tpu_kv_bench/run_torchtpu_vllm_bench.sh MODE=disagg_1p1d BACKEND=raiden PEERS=1 MODEL=Qwen/Qwen3.5-35B-A3B-FP8 HF_TOKEN=$HF_TOKEN
 #
 # Environment overrides:
-#   CDK_HOST, PYTHON_BIN, SITE, TPU_SYNC_SITE, VLLM_TORCHTPU, TRACE_DIR,
-#   BUNDLE, CDK_TAGS, CDK_ACK, RSYNC_BWLIMIT, BUNDLE_ONLY=1, RENDER_ONLY=1.
+#   CDK_HOST, CDK_CLUSTER, PYTHON_BIN, SITE, TPU_SYNC_SITE, VLLM_TORCHTPU,
+#   TRACE_DIR, BUNDLE, CDK_TAGS, CDK_ACK, RSYNC_BWLIMIT, BUNDLE_ONLY=1,
+#   RENDER_ONLY=1.
 set -euo pipefail
 
 CDK_HOST=${CDK_HOST:-wangziyi@10.128.0.211}
@@ -301,10 +302,12 @@ echo "registered $1 in $f"
 SH
 
 ack=${CDK_ACK:+--agent-code=$CDK_ACK}
+cluster_flag=""
+[[ -n ${CDK_CLUSTER:-} ]] && printf -v cluster_flag ' --cluster %q' "$CDK_CLUSTER"
 args=$(printf ' %q' "$@")
 
-echo "== 3/4 cdk job create $RECIPE $*"
-out=$("${SSH[@]}" "$CDK_HOST" "cdk $ack job create $RECIPE -t $TAGS \
+echo "== 3/4 cdk job create $RECIPE${cluster_flag} $*"
+out=$("${SSH[@]}" "$CDK_HOST" "cdk $ack job create $RECIPE$cluster_flag -t $TAGS \
     --active-deadline-seconds 7200 \
     --map-dir \"\$HOME/mooncake-cdk-torchtpu/bundle:*:/opt/mooncake-torchtpu\"$args" 2>&1) || {
     echo "$out" >&2

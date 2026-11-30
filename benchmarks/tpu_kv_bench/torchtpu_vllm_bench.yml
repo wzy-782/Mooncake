@@ -53,18 +53,10 @@ spec:
               secret:
                 secretName: vllm-hf-token
                 optional: true
-                items:
-                - key: HF_TOKEN
-                  path: token
             - name: huggingface-storage
-              ephemeral:
-                volumeClaimTemplate:
-                  spec:
-                    accessModes: ["ReadWriteOnce"]
-                    storageClassName: "premium-rwo"
-                    resources:
-                      requests:
-                        storage: 100Gi
+              emptyDir:
+                medium: Memory
+                sizeLimit: 120Gi
             containers:
             - name: peer
               image: {{ .IMAGE | default "us-central1-docker.pkg.dev/cloud-ullm-inference-ci-cd/vllm-torchtpu/vllm-torchtpu-prod:nightly-20261129" }}
@@ -102,7 +94,9 @@ spec:
               - |
                 set -euo pipefail
                 unset MEGASCALE_NUM_SLICES MEGASCALE_SLICE_ID MEGASCALE_PORT MEGASCALE_COORDINATOR_ADDRESS
-                [ -z "${HF_TOKEN:-}" ] && [ -s /var/run/hf-token/token ] && export HF_TOKEN="$(cat /var/run/hf-token/token)"
+                for _hf_f in /var/run/hf-token/token /var/run/hf-token/HF_TOKEN; do
+                  [ -z "${HF_TOKEN:-}" ] && [ -s "$_hf_f" ] && export HF_TOKEN="$(cat "$_hf_f")"
+                done
                 [ -z "${HF_TOKEN:-}" ] && unset HF_TOKEN
                 sysctl -w vm.max_map_count=8388608 2>/dev/null || true
                 if [ -w /sys/module/vfio_iommu_type1/parameters/dma_entry_limit ]; then
@@ -252,11 +246,11 @@ spec:
               resources:
                 limits:
                   cpu: "{{ .CPU | default "120" }}"
-                  memory: "{{ .MEMORY | default "400Gi" }}"
+                  memory: "{{ .MEMORY | default "600Gi" }}"
                   google.com/tpu: 4
                 requests:
                   cpu: "{{ .CPU | default "120" }}"
-                  memory: "{{ .MEMORY | default "400Gi" }}"
+                  memory: "{{ .MEMORY | default "600Gi" }}"
                   google.com/tpu: 4
             restartPolicy: Never
 
@@ -281,18 +275,10 @@ spec:
               secret:
                 secretName: vllm-hf-token
                 optional: true
-                items:
-                - key: HF_TOKEN
-                  path: token
             - name: huggingface-storage
-              ephemeral:
-                volumeClaimTemplate:
-                  spec:
-                    accessModes: ["ReadWriteOnce"]
-                    storageClassName: "premium-rwo"
-                    resources:
-                      requests:
-                        storage: 100Gi
+              emptyDir:
+                medium: Memory
+                sizeLimit: 120Gi
             containers:
             - name: initiator
               image: {{ .IMAGE | default "us-central1-docker.pkg.dev/cloud-ullm-inference-ci-cd/vllm-torchtpu/vllm-torchtpu-prod:nightly-20261129" }}
@@ -326,7 +312,9 @@ spec:
               - |
                 set -euo pipefail
                 unset MEGASCALE_NUM_SLICES MEGASCALE_SLICE_ID MEGASCALE_PORT MEGASCALE_COORDINATOR_ADDRESS
-                [ -z "${HF_TOKEN:-}" ] && [ -s /var/run/hf-token/token ] && export HF_TOKEN="$(cat /var/run/hf-token/token)"
+                for _hf_f in /var/run/hf-token/token /var/run/hf-token/HF_TOKEN; do
+                  [ -z "${HF_TOKEN:-}" ] && [ -s "$_hf_f" ] && export HF_TOKEN="$(cat "$_hf_f")"
+                done
                 [ -z "${HF_TOKEN:-}" ] && unset HF_TOKEN
                 sysctl -w vm.max_map_count=8388608 2>/dev/null || true
                 if [ -w /sys/module/vfio_iommu_type1/parameters/dma_entry_limit ]; then
@@ -596,10 +584,10 @@ spec:
               resources:
                 limits:
                   cpu: "{{ .CPU | default "120" }}"
-                  memory: "{{ .MEMORY | default "400Gi" }}"
+                  memory: "{{ .MEMORY | default "600Gi" }}"
                   google.com/tpu: 4
                 requests:
                   cpu: "{{ .CPU | default "120" }}"
-                  memory: "{{ .MEMORY | default "400Gi" }}"
+                  memory: "{{ .MEMORY | default "600Gi" }}"
                   google.com/tpu: 4
             restartPolicy: Never
