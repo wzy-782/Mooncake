@@ -1,0 +1,605 @@
+# CDK recipe: Tier 3 multi-host end-to-end TorchTPU vLLM serving benchmark
+# comparing baseline HBM, Raiden (`TPURaidenOffloadingConnector` /
+# `TPURaidenConnector`), and Mooncake (`TPUMooncakeOffloadingConnector` /
+# `TPUMooncakeConnector`) across 2+ tpu7x pods (2x2x1, 4 chips / 8 TensorCores).
+#
+# run_torchtpu_vllm_bench.sh mounts a lightweight overlay into
+# /opt/mooncake-torchtpu on top of `vllm-torchtpu-prod:nightly-20261129`.
+#
+# Modes:
+#   MODE=offload_cluster (default): N replicated vLLM-TorchTPU pods behind
+#     rr_router.py sharing a distributed KV prefix cache pool
+#     (BACKEND = baseline | raiden | mooncake; `tpu_sync` aliases `raiden`).
+#   MODE=disagg_1p1d: Initiator = Prefill (`kv_producer`) + toy_proxy_server.py
+#     + serve_bench.py; Peer(s) = Decode (`kv_consumer`)
+#     (BACKEND = mooncake | raiden; `tpu_sync` aliases `raiden`).
+#
+# Key variables:
+#   IMAGE, MODE, BACKEND, PEERS, MODEL, TP_SIZE, MAX_MODEL_LEN, GPU_MEM_UTIL,
+#   KV_CACHE_DTYPE, BLOCK_SIZE, HOST_CACHE_GB, LOCAL_BUFFER_MB, TENT_PROTOCOL,
+#   TENT_CONNECTIONS, TRANSFER_THREADS, UNIFIED_BLOCK_POOL, ATTENTION_BACKEND,
+#   NUM_GPU_BLOCKS_OVERRIDE, MAX_NUM_SEQS, ROUTER_POLICY, RAIDEN_ADMISSION_FLAG,
+#   HF_TOKEN, VLLM_EXTRA_ARGS, BENCH_ARGS, CPU, MEMORY.
+apiVersion: jobset.x-k8s.io/v1alpha2
+kind: JobSet
+metadata:
+  name: mooncake-torchtpu-vllm-bench
+spec:
+  successPolicy:
+    operator: All
+    targetReplicatedJobs:
+      - initiator
+  network:
+    enableDNSHostnames: true
+  replicatedJobs:
+  - name: peer
+    replicas: {{ .PEERS | default "1" }}
+    template:
+      spec:
+        parallelism: 1
+        completions: 1
+        backoffLimit: 0
+        template:
+          spec:
+            nodeSelector:
+              cloud.google.com/gke-tpu-accelerator: "tpu7x"
+              cloud.google.com/gke-tpu-topology: "2x2x1"
+            volumes:
+            - name: dshm
+              emptyDir:
+                medium: Memory
+                sizeLimit: 64Gi
+            - name: hf-token-volume
+              secret:
+                secretName: vllm-hf-token
+                optional: true
+                items:
+                - key: HF_TOKEN
+                  path: token
+            - name: huggingface-storage
+              ephemeral:
+                volumeClaimTemplate:
+                  spec:
+                    accessModes: ["ReadWriteOnce"]
+                    storageClassName: "premium-rwo"
+                    resources:
+                      requests:
+                        storage: 100Gi
+            containers:
+            - name: peer
+              image: {{ .IMAGE | default "us-central1-docker.pkg.dev/cloud-ullm-inference-ci-cd/vllm-torchtpu/vllm-torchtpu-prod:nightly-20261129" }}
+              imagePullPolicy: IfNotPresent
+              securityContext:
+                privileged: true
+              volumeMounts:
+              - name: dshm
+                mountPath: /dev/shm
+              - name: hf-token-volume
+                mountPath: /var/run/hf-token
+                readOnly: true
+              - name: huggingface-storage
+                mountPath: /root/.cache/huggingface
+              env:
+              - name: JS_NAME
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.labels['jobset.sigs.k8s.io/jobset-name']
+              - name: PEER_INDEX
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.labels['jobset.sigs.k8s.io/job-index']
+              - {name: MEGASCALE_NUM_SLICES, value: ""}
+              - {name: MEGASCALE_SLICE_ID, value: ""}
+              - {name: MEGASCALE_PORT, value: ""}
+              - {name: MEGASCALE_COORDINATOR_ADDRESS, value: ""}
+              - {name: PYTHONHASHSEED, value: "0"}
+              - {name: VLLM_ALLOW_LONG_MAX_MODEL_LEN, value: "1"}
+              - {name: VLLM_NO_USAGE_STATS, value: "1"}
+              - {name: XLA_PYTHON_CLIENT_PREALLOCATE, value: "false"}
+              - {name: HF_TOKEN, value: "{{ .HF_TOKEN | default "" }}"}
+              command: ["/bin/bash", "-c"]
+              args:
+              - |
+                set -euo pipefail
+                unset MEGASCALE_NUM_SLICES MEGASCALE_SLICE_ID MEGASCALE_PORT MEGASCALE_COORDINATOR_ADDRESS
+                [ -z "${HF_TOKEN:-}" ] && [ -s /var/run/hf-token/token ] && export HF_TOKEN="$(cat /var/run/hf-token/token)"
+                [ -z "${HF_TOKEN:-}" ] && unset HF_TOKEN
+                sysctl -w vm.max_map_count=8388608 2>/dev/null || true
+                if [ -w /sys/module/vfio_iommu_type1/parameters/dma_entry_limit ]; then
+                  echo 2000000 > /sys/module/vfio_iommu_type1/parameters/dma_entry_limit 2>/dev/null || true
+                fi
+
+                B=/opt/mooncake-torchtpu
+                export PYTHONPATH="$B/vllm-torchtpu:$B/tpu-sync:$B/site-packages:$B/vllm_bench:${PYTHONPATH:-}"
+                export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+${LD_LIBRARY_PATH}:}/usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu:$B/lib:$B/site-packages/mooncake"
+                export PATH="$B/bin:$PATH"
+                export PYTHONUNBUFFERED=1
+
+                MODE="{{ .MODE | default "offload_cluster" }}"
+                BACKEND="{{ .BACKEND | default "mooncake" }}"
+                [ "$BACKEND" = "tpu_sync" ] && BACKEND="raiden"
+                MODEL="{{ .MODEL | default "Qwen/Qwen3-32B" }}"
+                TP_SIZE="{{ .TP_SIZE | default "8" }}"
+                MAX_MODEL_LEN="{{ .MAX_MODEL_LEN | default "16384" }}"
+                GPU_MEM_UTIL="{{ .GPU_MEM_UTIL | default "0.70" }}"
+                KV_CACHE_DTYPE="{{ .KV_CACHE_DTYPE | default "fp8" }}"
+                BLOCK_SIZE="{{ .BLOCK_SIZE | default "128" }}"
+                HOST_CACHE_GB="{{ .HOST_CACHE_GB | default "32" }}"
+                LOCAL_BUFFER_MB="{{ .LOCAL_BUFFER_MB | default "512" }}"
+                TENT_PROTOCOL="{{ .TENT_PROTOCOL | default "hp_tcp" }}"
+                TENT_CONNECTIONS="{{ .TENT_CONNECTIONS | default "8" }}"
+                TRANSFER_THREADS="{{ .TRANSFER_THREADS | default "4" }}"
+                UNIFIED_BLOCK_POOL="{{ .UNIFIED_BLOCK_POOL | default "1" }}"
+                ATTENTION_BACKEND="{{ .ATTENTION_BACKEND | default "" }}"
+                NUM_GPU_BLOCKS_OVERRIDE="{{ .NUM_GPU_BLOCKS_OVERRIDE | default "" }}"
+                MAX_NUM_SEQS="{{ .MAX_NUM_SEQS | default "" }}"
+                RAIDEN_ADMISSION_FLAG="{{ .RAIDEN_ADMISSION_FLAG | default "TPU_RAIDEN_QWEN35_ADMISSION" }}"
+                VLLM_EXTRA_ARGS="{{ .VLLM_EXTRA_ARGS | default "" }}"
+                NODE_ID=$(( ${PEER_INDEX:-0} + 1 ))
+
+                export TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL="$UNIFIED_BLOCK_POOL"
+
+                # Fail fast if overlay precedence or Mooncake/tpu-sync imports fail.
+                python3 -c "
+                import mooncake, mooncake.tpu, tpu_sync, vllm_torchtpu
+                from tpu_sync.solutions.mooncake.torch import mooncake_provider
+                from vllm_torchtpu.offload.mooncake_connector import TPUMooncakeOffloadingConnector
+                from vllm_torchtpu.distributed.kv_transfer.mooncake_connector import TPUMooncakeConnector
+                for label, mod in (('vllm_torchtpu', vllm_torchtpu), ('mooncake', mooncake), ('mooncake_provider', mooncake_provider)):
+                    assert mod.__file__ and mod.__file__.startswith('/opt/mooncake-torchtpu/'), f'{label} loaded from {mod.__file__}'
+                print('[peer] overlay verified:', vllm_torchtpu.__file__, mooncake.__file__, mooncake_provider.__file__)
+                "
+
+                INIT_HOST="${JS_NAME}-initiator-0-0.${JS_NAME}"
+                INIT_IP=""
+                for _ in $(seq 1 900); do
+                  INIT_IP=$(python3 -c "import socket,sys; print(socket.gethostbyname(sys.argv[1]))" "$INIT_HOST" 2>/dev/null || true)
+                  [ -n "$INIT_IP" ] && break
+                  sleep 1
+                done
+                [ -n "$INIT_IP" ] || { echo "Failed to resolve $INIT_HOST" >&2; exit 1; }
+                MY_IP=$(hostname -i | awk '{print $1}')
+
+                wait_tcp() {
+                  local host="$1" port="$2"
+                  python3 - "$host" "$port" <<'PY'
+                import socket, sys, time
+                h, p = sys.argv[1], int(sys.argv[2])
+                for _ in range(900):
+                    try:
+                        with socket.create_connection((h, p), timeout=2):
+                            sys.exit(0)
+                    except OSError:
+                        time.sleep(1)
+                sys.exit(1)
+                PY
+                }
+
+                KV_ARGS=()
+                COMMON_ARGS=(
+                  --model "$MODEL"
+                  --host 0.0.0.0
+                  --tensor-parallel-size "$TP_SIZE"
+                  --max-model-len "$MAX_MODEL_LEN"
+                  --gpu-memory-utilization "$GPU_MEM_UTIL"
+                  --kv-cache-dtype "$KV_CACHE_DTYPE"
+                  --block-size "$BLOCK_SIZE"
+                  --seed 42
+                )
+                [ -n "$ATTENTION_BACKEND" ] && COMMON_ARGS+=(--attention-backend "$ATTENTION_BACKEND")
+                [ -n "$NUM_GPU_BLOCKS_OVERRIDE" ] && COMMON_ARGS+=(--num-gpu-blocks-override "$NUM_GPU_BLOCKS_OVERRIDE")
+                [ -n "$MAX_NUM_SEQS" ] && COMMON_ARGS+=(--max-num-seqs "$MAX_NUM_SEQS")
+
+                if [ "$MODE" = "offload_cluster" ]; then
+                  PORT=8400
+                  COMMON_ARGS+=(--port "$PORT" --enable-prefix-caching --enable-chunked-prefill)
+                  case "$BACKEND" in
+                    baseline)
+                      ;;
+                    mooncake)
+                      wait_tcp "$INIT_IP" 50051
+                      wait_tcp "$INIT_IP" 8080
+                      # Divide host DRAM budget across TP ranks so per-pod total matches Raiden's cpu_bytes_to_use.
+                      PER_RANK_SEG_BYTES=$(( HOST_CACHE_GB * 1073741824 / TP_SIZE ))
+                      KV_CFG=$(printf '{"kv_connector":"TPUMooncakeOffloadingConnector","kv_connector_module_path":"vllm_torchtpu.offload.mooncake_connector","kv_role":"kv_both","kv_connector_extra_config":{"master_server_address":"%s:50051","metadata_server":"http://%s:8080/metadata","protocol":"%s","global_segment_size":%d,"local_buffer_size":"%sMB","tent_connections":%s,"transfer_threads":%s,"local_hostname":"%s"}}' \
+                        "$INIT_IP" "$INIT_IP" "$TENT_PROTOCOL" "$PER_RANK_SEG_BYTES" "$LOCAL_BUFFER_MB" "$TENT_CONNECTIONS" "$TRANSFER_THREADS" "$MY_IP")
+                      KV_ARGS=(--kv-transfer-config "$KV_CFG")
+                      ;;
+                    raiden)
+                      wait_tcp "$INIT_IP" 50051
+                      CPU_BYTES=$(( HOST_CACHE_GB * 1073741824 ))
+                      KV_CFG=$(printf '{"kv_connector":"TPURaidenOffloadingConnector","kv_connector_module_path":"vllm_torchtpu.offload.raiden_connector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use":%d,"raiden_controller_port":27800,"raiden_job_name":"offload-pod-%s","global_registry_address":"%s:50051","store_server_ip":"%s"}}' \
+                        "$CPU_BYTES" "$NODE_ID" "$INIT_IP" "$MY_IP")
+                      KV_ARGS=(--kv-transfer-config "$KV_CFG")
+                      ;;
+                    *)
+                      echo "Unknown BACKEND=$BACKEND for offload_cluster" >&2; exit 1 ;;
+                  esac
+                elif [ "$MODE" = "disagg_1p1d" ]; then
+                  PORT=9400
+                  COMMON_ARGS+=(--port "$PORT" --no-enable-prefix-caching --async-scheduling --max-num-batched-tokens 8192)
+                  case "$BACKEND" in
+                    mooncake)
+                      KV_CFG=$(printf '{"kv_connector":"TPUMooncakeConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.mooncake_connector","kv_role":"kv_consumer","kv_connector_extra_config":{"protocol":"%s","tent_connections":%s,"transfer_threads":%s,"local_hostname":"%s"}}' \
+                        "$TENT_PROTOCOL" "$TENT_CONNECTIONS" "$TRANSFER_THREADS" "$MY_IP")
+                      KV_ARGS=(--kv-transfer-config "$KV_CFG")
+                      ;;
+                    raiden)
+                      export TPU_USE_RAIDEN_KV_CACHE_MANAGER=1
+                      export "${RAIDEN_ADMISSION_FLAG}=1"
+                      export VLLM_KV_CACHE_LAYOUT="${VLLM_KV_CACHE_LAYOUT:-HND}"
+                      export TPU_RAIDEN_RESHARD_IMPL="${TPU_RAIDEN_RESHARD_IMPL:-store}"
+                      export TPU_RAIDEN_ADVERTISE_HOST="$MY_IP"
+                      export TPU_RAIDEN_JOB_NAME="decode"
+                      export TPU_RAIDEN_ENGINE_ID="decode-engine-${NODE_ID}"
+                      export TPU_RAIDEN_TRANSFER_PARALLELISM="${TPU_RAIDEN_TRANSFER_PARALLELISM:-$TP_SIZE}"
+                      export TPU_RAIDEN_DST_SHARDS="${TPU_RAIDEN_DST_SHARDS:-$TP_SIZE}"
+                      export TPU_RAIDEN_RESHARD_PORT_BASE="${TPU_RAIDEN_RESHARD_PORT_BASE:-28000}"
+                      export TPU_RAIDEN_STORE_DISPATCH_PORT_BASE="${TPU_RAIDEN_STORE_DISPATCH_PORT_BASE:-28100}"
+                      export TPU_KV_TRANSFER_PORT="${TPU_KV_TRANSFER_PORT:-9200}"
+                      KV_ARGS=(--kv-transfer-config '{"kv_connector":"TPURaidenConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_connector","kv_role":"kv_consumer","kv_port":14579}')
+                      ;;
+                    *)
+                      echo "Unknown BACKEND=$BACKEND for disagg_1p1d" >&2; exit 1 ;;
+                  esac
+                else
+                  echo "Unknown MODE=$MODE" >&2; exit 1
+                fi
+
+                echo "[peer $NODE_ID] starting vllm serve mode=$MODE backend=$BACKEND port=$PORT ip=$MY_IP init=$INIT_IP"
+                # shellcheck disable=SC2086
+                exec vllm serve "${COMMON_ARGS[@]}" "${KV_ARGS[@]}" $VLLM_EXTRA_ARGS
+              resources:
+                limits:
+                  cpu: "{{ .CPU | default "120" }}"
+                  memory: "{{ .MEMORY | default "400Gi" }}"
+                  google.com/tpu: 4
+                requests:
+                  cpu: "{{ .CPU | default "120" }}"
+                  memory: "{{ .MEMORY | default "400Gi" }}"
+                  google.com/tpu: 4
+            restartPolicy: Never
+
+  - name: initiator
+    replicas: 1
+    template:
+      spec:
+        parallelism: 1
+        completions: 1
+        backoffLimit: 0
+        template:
+          spec:
+            nodeSelector:
+              cloud.google.com/gke-tpu-accelerator: "tpu7x"
+              cloud.google.com/gke-tpu-topology: "2x2x1"
+            volumes:
+            - name: dshm
+              emptyDir:
+                medium: Memory
+                sizeLimit: 64Gi
+            - name: hf-token-volume
+              secret:
+                secretName: vllm-hf-token
+                optional: true
+                items:
+                - key: HF_TOKEN
+                  path: token
+            - name: huggingface-storage
+              ephemeral:
+                volumeClaimTemplate:
+                  spec:
+                    accessModes: ["ReadWriteOnce"]
+                    storageClassName: "premium-rwo"
+                    resources:
+                      requests:
+                        storage: 100Gi
+            containers:
+            - name: initiator
+              image: {{ .IMAGE | default "us-central1-docker.pkg.dev/cloud-ullm-inference-ci-cd/vllm-torchtpu/vllm-torchtpu-prod:nightly-20261129" }}
+              imagePullPolicy: IfNotPresent
+              securityContext:
+                privileged: true
+              volumeMounts:
+              - name: dshm
+                mountPath: /dev/shm
+              - name: hf-token-volume
+                mountPath: /var/run/hf-token
+                readOnly: true
+              - name: huggingface-storage
+                mountPath: /root/.cache/huggingface
+              env:
+              - name: JS_NAME
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.labels['jobset.sigs.k8s.io/jobset-name']
+              - {name: MEGASCALE_NUM_SLICES, value: ""}
+              - {name: MEGASCALE_SLICE_ID, value: ""}
+              - {name: MEGASCALE_PORT, value: ""}
+              - {name: MEGASCALE_COORDINATOR_ADDRESS, value: ""}
+              - {name: PYTHONHASHSEED, value: "0"}
+              - {name: VLLM_ALLOW_LONG_MAX_MODEL_LEN, value: "1"}
+              - {name: VLLM_NO_USAGE_STATS, value: "1"}
+              - {name: XLA_PYTHON_CLIENT_PREALLOCATE, value: "false"}
+              - {name: HF_TOKEN, value: "{{ .HF_TOKEN | default "" }}"}
+              command: ["/bin/bash", "-c"]
+              args:
+              - |
+                set -euo pipefail
+                unset MEGASCALE_NUM_SLICES MEGASCALE_SLICE_ID MEGASCALE_PORT MEGASCALE_COORDINATOR_ADDRESS
+                [ -z "${HF_TOKEN:-}" ] && [ -s /var/run/hf-token/token ] && export HF_TOKEN="$(cat /var/run/hf-token/token)"
+                [ -z "${HF_TOKEN:-}" ] && unset HF_TOKEN
+                sysctl -w vm.max_map_count=8388608 2>/dev/null || true
+                if [ -w /sys/module/vfio_iommu_type1/parameters/dma_entry_limit ]; then
+                  echo 2000000 > /sys/module/vfio_iommu_type1/parameters/dma_entry_limit 2>/dev/null || true
+                fi
+
+                B=/opt/mooncake-torchtpu
+                export PYTHONPATH="$B/vllm-torchtpu:$B/tpu-sync:$B/site-packages:$B/vllm_bench:${PYTHONPATH:-}"
+                export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+${LD_LIBRARY_PATH}:}/usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu:$B/lib:$B/site-packages/mooncake"
+                export PATH="$B/bin:$PATH"
+                export PYTHONUNBUFFERED=1
+                cat "$B/BUNDLE_INFO"
+
+                MODE="{{ .MODE | default "offload_cluster" }}"
+                BACKEND="{{ .BACKEND | default "mooncake" }}"
+                [ "$BACKEND" = "tpu_sync" ] && BACKEND="raiden"
+                PEERS="{{ .PEERS | default "1" }}"
+                MODEL="{{ .MODEL | default "Qwen/Qwen3-32B" }}"
+                TP_SIZE="{{ .TP_SIZE | default "8" }}"
+                MAX_MODEL_LEN="{{ .MAX_MODEL_LEN | default "16384" }}"
+                GPU_MEM_UTIL="{{ .GPU_MEM_UTIL | default "0.70" }}"
+                KV_CACHE_DTYPE="{{ .KV_CACHE_DTYPE | default "fp8" }}"
+                BLOCK_SIZE="{{ .BLOCK_SIZE | default "128" }}"
+                HOST_CACHE_GB="{{ .HOST_CACHE_GB | default "32" }}"
+                LOCAL_BUFFER_MB="{{ .LOCAL_BUFFER_MB | default "512" }}"
+                TENT_PROTOCOL="{{ .TENT_PROTOCOL | default "hp_tcp" }}"
+                TENT_CONNECTIONS="{{ .TENT_CONNECTIONS | default "8" }}"
+                TRANSFER_THREADS="{{ .TRANSFER_THREADS | default "4" }}"
+                UNIFIED_BLOCK_POOL="{{ .UNIFIED_BLOCK_POOL | default "1" }}"
+                ATTENTION_BACKEND="{{ .ATTENTION_BACKEND | default "" }}"
+                NUM_GPU_BLOCKS_OVERRIDE="{{ .NUM_GPU_BLOCKS_OVERRIDE | default "" }}"
+                MAX_NUM_SEQS="{{ .MAX_NUM_SEQS | default "" }}"
+                ROUTER_POLICY="{{ .ROUTER_POLICY | default "round_robin" }}"
+                RAIDEN_ADMISSION_FLAG="{{ .RAIDEN_ADMISSION_FLAG | default "TPU_RAIDEN_QWEN35_ADMISSION" }}"
+                VLLM_EXTRA_ARGS="{{ .VLLM_EXTRA_ARGS | default "" }}"
+                BENCH_ARGS="{{ .BENCH_ARGS | default "" }}"
+
+                export TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL="$UNIFIED_BLOCK_POOL"
+
+                # Fail fast if overlay precedence or Mooncake/tpu-sync imports fail.
+                python3 -c "
+                import mooncake, mooncake.tpu, tpu_sync, vllm_torchtpu
+                from tpu_sync.solutions.mooncake.torch import mooncake_provider
+                from vllm_torchtpu.offload.mooncake_connector import TPUMooncakeOffloadingConnector
+                from vllm_torchtpu.distributed.kv_transfer.mooncake_connector import TPUMooncakeConnector
+                for label, mod in (('vllm_torchtpu', vllm_torchtpu), ('mooncake', mooncake), ('mooncake_provider', mooncake_provider)):
+                    assert mod.__file__ and mod.__file__.startswith('/opt/mooncake-torchtpu/'), f'{label} loaded from {mod.__file__}'
+                print('[initiator] overlay verified:', vllm_torchtpu.__file__, mooncake.__file__, mooncake_provider.__file__)
+                "
+
+                OUT="${CDK_OUTPUT_DIR:-/tmp/torchtpu_vllm_bench}"
+                mkdir -p "$OUT"
+                MY_IP=$(hostname -i | awk '{print $1}')
+
+                BG_PIDS=()
+                cleanup() {
+                  for pid in "${BG_PIDS[@]}"; do
+                    kill "$pid" 2>/dev/null || true
+                  done
+                  wait 2>/dev/null || true
+                }
+                trap cleanup EXIT
+
+                wait_tcp() {
+                  local host="$1" port="$2"
+                  python3 - "$host" "$port" <<'PY'
+                import socket, sys, time
+                h, p = sys.argv[1], int(sys.argv[2])
+                for _ in range(180):
+                    try:
+                        with socket.create_connection((h, p), timeout=2):
+                            sys.exit(0)
+                    except OSError:
+                        time.sleep(1)
+                sys.exit(1)
+                PY
+                }
+
+                wait_health() {
+                  local url="$1" watch_pid="${2:-}" log_file="${3:-}"
+                  echo "[initiator] waiting for $url ..."
+                  python3 - "$url" "$watch_pid" "$log_file" <<'PY'
+                import os, sys, time, urllib.request
+                url, pid_s, logf = sys.argv[1], sys.argv[2], sys.argv[3]
+                watch_pid = int(pid_s) if pid_s else 0
+                for i in range(1800):
+                    if watch_pid:
+                        dead = False
+                        try:
+                            with open(f"/proc/{watch_pid}/stat", "r") as sf:
+                                st = sf.read().split(") ", 1)[1].split(" ", 1)[0]
+                                if st == "Z":
+                                    dead = True
+                        except OSError:
+                            dead = True
+                        if dead:
+                            print(f"[initiator] watched process {watch_pid} exited early", file=sys.stderr, flush=True)
+                            if logf and os.path.isfile(logf):
+                                with open(logf, "r", errors="replace") as f:
+                                    print(f.read()[-4000:], file=sys.stderr, flush=True)
+                            sys.exit(1)
+                    try:
+                        with urllib.request.urlopen(url, timeout=3) as r:
+                            if r.status == 200:
+                                print(f"[initiator] ready: {url} (after {i}s)", flush=True)
+                                sys.exit(0)
+                    except Exception:
+                        pass
+                    if i % 30 == 0 and i > 0:
+                        print(f"[initiator] still waiting on {url} ({i}s)...", flush=True)
+                    time.sleep(1)
+                print(f"[initiator] timed out waiting for {url}", file=sys.stderr)
+                if logf and os.path.isfile(logf):
+                    with open(logf, "r", errors="replace") as f:
+                        print(f.read()[-4000:], file=sys.stderr, flush=True)
+                sys.exit(1)
+                PY
+                }
+
+                # 1. Start distributed control plane for offload_cluster backends.
+                if [ "$MODE" = "offload_cluster" ] && [ "$BACKEND" = "mooncake" ]; then
+                  "$B/bin/mooncake_master" \
+                    --rpc_port=50051 \
+                    --enable_http_metadata_server=true \
+                    --http_metadata_server_host=0.0.0.0 \
+                    --http_metadata_server_port=8080 \
+                    --eviction_ratio=0.10 \
+                    --eviction_high_watermark_ratio=0.85 \
+                    >"$OUT/mooncake_master.log" 2>&1 &
+                  BG_PIDS+=($!)
+                  wait_tcp 127.0.0.1 50051
+                  wait_tcp 127.0.0.1 8080
+                elif [ "$MODE" = "offload_cluster" ] && [ "$BACKEND" = "raiden" ]; then
+                  "$B/bin/global_registry_server" --port=50051 \
+                    >"$OUT/global_registry.log" 2>&1 &
+                  BG_PIDS+=($!)
+                  wait_tcp 127.0.0.1 50051
+                fi
+
+                # 2. Start local vLLM-TorchTPU engine (pod 0 / prefiller) on :8400.
+                KV_ARGS=()
+                COMMON_ARGS=(
+                  --model "$MODEL"
+                  --host 0.0.0.0
+                  --port 8400
+                  --tensor-parallel-size "$TP_SIZE"
+                  --max-model-len "$MAX_MODEL_LEN"
+                  --gpu-memory-utilization "$GPU_MEM_UTIL"
+                  --kv-cache-dtype "$KV_CACHE_DTYPE"
+                  --block-size "$BLOCK_SIZE"
+                  --seed 42
+                )
+                [ -n "$ATTENTION_BACKEND" ] && COMMON_ARGS+=(--attention-backend "$ATTENTION_BACKEND")
+                [ -n "$NUM_GPU_BLOCKS_OVERRIDE" ] && COMMON_ARGS+=(--num-gpu-blocks-override "$NUM_GPU_BLOCKS_OVERRIDE")
+                [ -n "$MAX_NUM_SEQS" ] && COMMON_ARGS+=(--max-num-seqs "$MAX_NUM_SEQS")
+
+                if [ "$MODE" = "offload_cluster" ]; then
+                  COMMON_ARGS+=(--enable-prefix-caching --enable-chunked-prefill)
+                  case "$BACKEND" in
+                    baseline) ;;
+                    mooncake)
+                      PER_RANK_SEG_BYTES=$(( HOST_CACHE_GB * 1073741824 / TP_SIZE ))
+                      KV_CFG=$(printf '{"kv_connector":"TPUMooncakeOffloadingConnector","kv_connector_module_path":"vllm_torchtpu.offload.mooncake_connector","kv_role":"kv_both","kv_connector_extra_config":{"master_server_address":"%s:50051","metadata_server":"http://%s:8080/metadata","protocol":"%s","global_segment_size":%d,"local_buffer_size":"%sMB","tent_connections":%s,"transfer_threads":%s,"local_hostname":"%s"}}' \
+                        "$MY_IP" "$MY_IP" "$TENT_PROTOCOL" "$PER_RANK_SEG_BYTES" "$LOCAL_BUFFER_MB" "$TENT_CONNECTIONS" "$TRANSFER_THREADS" "$MY_IP")
+                      KV_ARGS=(--kv-transfer-config "$KV_CFG")
+                      ;;
+                    raiden)
+                      CPU_BYTES=$(( HOST_CACHE_GB * 1073741824 ))
+                      KV_CFG=$(printf '{"kv_connector":"TPURaidenOffloadingConnector","kv_connector_module_path":"vllm_torchtpu.offload.raiden_connector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use":%d,"raiden_controller_port":27800,"raiden_job_name":"offload-pod-0","global_registry_address":"%s:50051","store_server_ip":"%s"}}' \
+                        "$CPU_BYTES" "$MY_IP" "$MY_IP")
+                      KV_ARGS=(--kv-transfer-config "$KV_CFG")
+                      ;;
+                    *) echo "Unknown BACKEND=$BACKEND" >&2; exit 1 ;;
+                  esac
+                elif [ "$MODE" = "disagg_1p1d" ]; then
+                  COMMON_ARGS+=(--no-enable-prefix-caching --async-scheduling --max-num-batched-tokens 8192)
+                  case "$BACKEND" in
+                    mooncake)
+                      KV_CFG=$(printf '{"kv_connector":"TPUMooncakeConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.mooncake_connector","kv_role":"kv_producer","kv_connector_extra_config":{"protocol":"%s","ctrl_port":27600,"tent_connections":%s,"transfer_threads":%s,"local_hostname":"%s"}}' \
+                        "$TENT_PROTOCOL" "$TENT_CONNECTIONS" "$TRANSFER_THREADS" "$MY_IP")
+                      KV_ARGS=(--kv-transfer-config "$KV_CFG")
+                      ;;
+                    raiden)
+                      export TPU_USE_RAIDEN_KV_CACHE_MANAGER=1
+                      export "${RAIDEN_ADMISSION_FLAG}=1"
+                      export VLLM_KV_CACHE_LAYOUT="${VLLM_KV_CACHE_LAYOUT:-HND}"
+                      export TPU_RAIDEN_RESHARD_IMPL="${TPU_RAIDEN_RESHARD_IMPL:-store}"
+                      export TPU_RAIDEN_ADVERTISE_HOST="$MY_IP"
+                      export TPU_RAIDEN_JOB_NAME="prefill"
+                      export TPU_RAIDEN_ENGINE_ID="prefill-engine-0"
+                      export TPU_RAIDEN_TRANSFER_PARALLELISM="${TPU_RAIDEN_TRANSFER_PARALLELISM:-$TP_SIZE}"
+                      export TPU_RAIDEN_DST_SHARDS="${TPU_RAIDEN_DST_SHARDS:-$TP_SIZE}"
+                      export TPU_RAIDEN_RESHARD_PORT_BASE="${TPU_RAIDEN_RESHARD_PORT_BASE:-27000}"
+                      export TPU_RAIDEN_STORE_DISPATCH_PORT_BASE="${TPU_RAIDEN_STORE_DISPATCH_PORT_BASE:-27100}"
+                      export TPU_KV_TRANSFER_PORT="${TPU_KV_TRANSFER_PORT:-9100}"
+                      KV_ARGS=(--kv-transfer-config '{"kv_connector":"TPURaidenConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_connector","kv_role":"kv_producer","kv_port":14579}')
+                      ;;
+                    *) echo "Unknown BACKEND=$BACKEND for disagg_1p1d" >&2; exit 1 ;;
+                  esac
+                else
+                  echo "Unknown MODE=$MODE" >&2; exit 1
+                fi
+
+                echo "[initiator] starting vllm serve mode=$MODE backend=$BACKEND ip=$MY_IP"
+                # shellcheck disable=SC2086
+                vllm serve "${COMMON_ARGS[@]}" "${KV_ARGS[@]}" $VLLM_EXTRA_ARGS \
+                  >"$OUT/vllm_initiator.log" 2>&1 &
+                VLLM_PID=$!
+                BG_PIDS+=("$VLLM_PID")
+
+                # 3. Wait for local vLLM and all peer vLLM pods to become healthy.
+                wait_health "http://127.0.0.1:8400/health" "$VLLM_PID" "$OUT/vllm_initiator.log"
+                PEER_HOSTS=()
+                METRICS_EPS="http://127.0.0.1:8400"
+                ROUTER_BACKENDS=("127.0.0.1:8400")
+                PEER_PORT=$([ "$MODE" = "disagg_1p1d" ] && echo 9400 || echo 8400)
+                for idx in $(seq 0 $(( PEERS - 1 ))); do
+                  ph="${JS_NAME}-peer-${idx}-0.${JS_NAME}"
+                  wait_health "http://${ph}:${PEER_PORT}/health"
+                  PEER_HOSTS+=("$ph")
+                  METRICS_EPS="${METRICS_EPS},http://${ph}:${PEER_PORT}"
+                  ROUTER_BACKENDS+=("${ph}:${PEER_PORT}")
+                done
+
+                # 4. Launch front-end router / disagg proxy on :8000.
+                if [ "$MODE" = "offload_cluster" ]; then
+                  python3 "$B/vllm_bench/rr_router.py" \
+                    --host 0.0.0.0 --port 8000 \
+                    --policy "$ROUTER_POLICY" \
+                    --backends "${ROUTER_BACKENDS[@]}" \
+                    >"$OUT/router.log" 2>&1 &
+                  BG_PIDS+=($!)
+                  wait_health "http://127.0.0.1:8000/health"
+                  if [ -z "$BENCH_ARGS" ]; then
+                    BENCH_ARGS="--scenarios shared_prefix_offload,multiturn_chat,fast25_conversation,fast25_toolagent --num-prefixes 8 --prefix-tokens 8192 --suffix-tokens 128 --output-tokens 128 --num-prompts 80 --qps 2.0"
+                  fi
+                else
+                  DECODER_PORTS=()
+                  for _ in "${PEER_HOSTS[@]}"; do DECODER_PORTS+=(9400); done
+                  python3 "$B/vllm_bench/toy_proxy_server.py" \
+                    --host 0.0.0.0 --port 8000 \
+                    --prefiller-hosts 127.0.0.1 --prefiller-ports 8400 \
+                    --decoder-hosts "${PEER_HOSTS[@]}" --decoder-ports "${DECODER_PORTS[@]}" \
+                    >"$OUT/proxy.log" 2>&1 &
+                  BG_PIDS+=($!)
+                  wait_tcp 127.0.0.1 8000
+                  if [ -z "$BENCH_ARGS" ]; then
+                    BENCH_ARGS="--scenarios disagg_slo_sweep --prefix-tokens 4096 --output-tokens 128 --num-prompts 48 --qps-sweep 1,2,4"
+                  fi
+                fi
+
+                # 5. Execute Tier 3 serving benchmark harness and persist metrics.
+                # shellcheck disable=SC2086
+                python3 "$B/vllm_bench/serve_bench.py" \
+                  --mode run \
+                  --endpoint "http://127.0.0.1:8000" \
+                  --metrics-endpoints "$METRICS_EPS" \
+                  --model "$MODEL" \
+                  --label "torchtpu_${MODE}_${BACKEND}" \
+                  --trace-dir "$B/traces" \
+                  --output-json "$OUT/vllm_${MODE}_${BACKEND}.json" \
+                  $BENCH_ARGS \
+                  | tee "$OUT/bench.log"
+
+                echo "=== Connector / transfer audit log tail (initiator) ==="
+                grep -E "TPUMooncakeOffloadingConnector|TPUMooncakeConnector|TPUMooncakeOffloadingManager|External prefix cache hit rate|TPURaiden" "$OUT/vllm_initiator.log" | tail -n 30 || true
+              resources:
+                limits:
+                  cpu: "{{ .CPU | default "120" }}"
+                  memory: "{{ .MEMORY | default "400Gi" }}"
+                  google.com/tpu: 4
+                requests:
+                  cpu: "{{ .CPU | default "120" }}"
+                  memory: "{{ .MEMORY | default "400Gi" }}"
+                  google.com/tpu: 4
+            restartPolicy: Never

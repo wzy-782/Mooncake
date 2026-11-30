@@ -305,6 +305,9 @@ def scrape_prometheus_metrics(endpoints: Sequence[str]) -> Dict[str, float]:
         "vllm:kv_cache_usage_perc",
         "vllm:gpu_cache_usage_perc",
         "vllm:num_requests_waiting",
+        "vllm:kv_offload_",
+        "vllm:prompt_tokens_cached_by_source",
+        "tpu_raiden_",
     )
     totals: Dict[str, float] = {}
     gauge_counts: Dict[str, int] = {}
@@ -355,7 +358,7 @@ def diff_prometheus_metrics(
 ) -> Dict[str, float]:
     out: Dict[str, float] = {}
     for k, v_after in after.items():
-        if k.endswith("_total"):
+        if k.endswith(("_total", "_sum", "_count")):
             out[k] = max(0.0, v_after - before.get(k, 0.0))
         else:
             out[k] = v_after
@@ -642,11 +645,21 @@ def summarize_scenario(
         "server_metrics": {
             "hbm_prefix_hit_rate": round(prom_delta.get("hbm_prefix_hit_rate", 0.0), 4),
             "external_prefix_hit_rate": round(prom_delta.get("external_prefix_hit_rate", 0.0), 4),
+            "hbm_prefix_hits_total": int(prom_delta.get("vllm:prefix_cache_hits_total", 0.0)),
+            "hbm_prefix_queries_total": int(prom_delta.get("vllm:prefix_cache_queries_total", 0.0)),
+            "external_prefix_hits_total": int(prom_delta.get("vllm:external_prefix_cache_hits_total", 0.0)),
+            "external_prefix_queries_total": int(prom_delta.get("vllm:external_prefix_cache_queries_total", 0.0)),
             "kv_cache_usage_perc": round(
                 prom_delta.get("vllm:kv_cache_usage_perc", prom_delta.get("vllm:gpu_cache_usage_perc", 0.0)),
                 4,
             ),
             "preemptions": int(prom_delta.get("vllm:num_preemptions_total", 0.0)),
+            "offload_metrics": {
+                k: round(v, 4)
+                for k, v in sorted(prom_delta.items())
+                if k.startswith(("vllm:kv_offload_", "vllm:prompt_tokens_cached_by_source", "tpu_raiden_"))
+                and v > 0
+            },
         },
     }
 
