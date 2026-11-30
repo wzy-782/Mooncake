@@ -240,9 +240,38 @@ spec:
                   echo "Unknown MODE=$MODE" >&2; exit 1
                 fi
 
-                echo "[peer $NODE_ID] starting vllm serve mode=$MODE backend=$BACKEND port=$PORT ip=$MY_IP init=$INIT_IP"
+                PEER_OUT="${CDK_OUTPUT_DIR:-/tmp/torchtpu_vllm_bench}/peer"
+                mkdir -p "$PEER_OUT"
+                PEER_LOG="$PEER_OUT/vllm_peer_${PEER_INDEX:-0}.log"
+                LOCAL_PEER_LOG="/tmp/vllm_peer_${PEER_INDEX:-0}.log"
+                : >"$LOCAL_PEER_LOG"
+                echo "[peer $NODE_ID] starting vllm serve mode=$MODE backend=$BACKEND port=$PORT ip=$MY_IP init=$INIT_IP log=$PEER_LOG"
+                # Persist peer logs to GCS both periodically and on graceful shutdown
+                # so decode/offload transfer audit lines remain readable even when
+                # kubectl/cdk log streaming is restricted on shared clusters.
+                (
+                  while true; do
+                    sleep 15
+                    cp -f "$LOCAL_PEER_LOG" "$PEER_LOG" 2>/dev/null || true
+                  done
+                ) &
+                SYNC_PID=$!
                 # shellcheck disable=SC2086
-                exec vllm serve "${COMMON_ARGS[@]}" "${KV_ARGS[@]}" $VLLM_EXTRA_ARGS
+                vllm serve "${COMMON_ARGS[@]}" "${KV_ARGS[@]}" $VLLM_EXTRA_ARGS \
+                  >"$LOCAL_PEER_LOG" 2>&1 &
+                VLLM_PID=$!
+                tail -n +1 -F "$LOCAL_PEER_LOG" &
+                TAIL_PID=$!
+                flush_peer_log() {
+                  kill "$SYNC_PID" "$TAIL_PID" 2>/dev/null || true
+                  cp -f "$LOCAL_PEER_LOG" "$PEER_LOG" 2>/dev/null || true
+                }
+                trap 'kill -TERM "$VLLM_PID" 2>/dev/null || true; wait "$VLLM_PID" 2>/dev/null || true; flush_peer_log' TERM INT
+                trap flush_peer_log EXIT
+                RC=0
+                wait "$VLLM_PID" || RC=$?
+                flush_peer_log
+                exit "$RC"
               resources:
                 limits:
                   cpu: "{{ .CPU | default "120" }}"

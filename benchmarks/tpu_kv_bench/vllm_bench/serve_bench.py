@@ -139,7 +139,9 @@ def gen_shared_prefix_offload(
     for i in range(num_prompts):
         if i > 0 and request_rate > 0:
             t += rng.expovariate(request_rate)
-        p_idx = i % num_prefixes
+        # Rotate prefix parity each round so even num_prefixes do not stay
+        # pinned to the same pod under 2-pod round_robin routing.
+        p_idx = (i + (i // num_prefixes)) % num_prefixes
         suffix = _make_block_text(900000 + i, suffix_tokens)
         reqs.append(
             ServeRequest(
@@ -335,6 +337,8 @@ def scrape_prometheus_metrics(endpoints: Sequence[str]) -> Dict[str, float]:
             if not m:
                 continue
             name, _, val_s = m.groups()
+            if name.endswith(("_created", "_bucket")):
+                continue
             if not any(name == p or name.startswith(p) for p in wanted_prefixes):
                 continue
             try:
