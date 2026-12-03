@@ -119,6 +119,13 @@ spec:
                 if [ -w /sys/module/vfio_iommu_type1/parameters/dma_entry_limit ]; then
                   echo 2000000 > /sys/module/vfio_iommu_type1/parameters/dma_entry_limit 2>/dev/null || true
                 fi
+                OLD_NOFILE=$(ulimit -Sn)
+                HARD_NOFILE=$(ulimit -Hn)
+                if [ "$OLD_NOFILE" != "unlimited" ] && [ "$OLD_NOFILE" -lt 65536 ] 2>/dev/null; then
+                  ulimit -Sn 65536 2>/dev/null || ulimit -n 65536 2>/dev/null || ulimit -Sn "$HARD_NOFILE" 2>/dev/null || true
+                fi
+                NEW_NOFILE=$(ulimit -Sn)
+                NEW_HARD_NOFILE=$(ulimit -Hn)
 
                 B=/opt/mooncake-torchtpu
                 export PYTHONPATH="$B/vllm-torchtpu:$B/tpu-sync:$B/site-packages:$B/vllm_bench:${PYTHONPATH:-}"
@@ -411,6 +418,14 @@ spec:
 
                 PEER_OUT="${CDK_OUTPUT_DIR:-/tmp/torchtpu_vllm_bench}/peer"
                 mkdir -p "$PEER_OUT"
+                IP_LOCAL_PORT_RANGE=$(cat /proc/sys/net/ipv4/ip_local_port_range 2>/dev/null || echo unknown)
+                {
+                  echo "host=$(hostname) ip=$MY_IP peer_index=${PEER_INDEX:-0} role=${POD_ROLE:-peer}-${ROLE_IDX:-${PEER_INDEX:-0}}"
+                  echo "nofile: $OLD_NOFILE -> $NEW_NOFILE (hard=$HARD_NOFILE -> $NEW_HARD_NOFILE)"
+                  echo "ip_local_port_range: $IP_LOCAL_PORT_RANGE"
+                  echo "vm.max_map_count: $(cat /proc/sys/vm/max_map_count 2>/dev/null || echo unknown)"
+                } > "$PEER_OUT/sys_limits_${PEER_INDEX:-0}.txt"
+                echo "[peer $NODE_ID] nofile: $OLD_NOFILE -> $NEW_NOFILE (hard=$HARD_NOFILE -> $NEW_HARD_NOFILE), ip_local_port_range: $IP_LOCAL_PORT_RANGE"
                 if [ "$MODE" = "xpyd_multi" ]; then
                   PEER_LOG="$PEER_OUT/vllm_${POD_ROLE}_${ROLE_IDX}.log"
                   LOCAL_PEER_LOG="/tmp/vllm_${POD_ROLE}_${ROLE_IDX}.log"
@@ -571,6 +586,13 @@ spec:
                 if [ -w /sys/module/vfio_iommu_type1/parameters/dma_entry_limit ]; then
                   echo 2000000 > /sys/module/vfio_iommu_type1/parameters/dma_entry_limit 2>/dev/null || true
                 fi
+                OLD_NOFILE=$(ulimit -Sn)
+                HARD_NOFILE=$(ulimit -Hn)
+                if [ "$OLD_NOFILE" != "unlimited" ] && [ "$OLD_NOFILE" -lt 65536 ] 2>/dev/null; then
+                  ulimit -Sn 65536 2>/dev/null || ulimit -n 65536 2>/dev/null || ulimit -Sn "$HARD_NOFILE" 2>/dev/null || true
+                fi
+                NEW_NOFILE=$(ulimit -Sn)
+                NEW_HARD_NOFILE=$(ulimit -Hn)
 
                 B=/opt/mooncake-torchtpu
                 export PYTHONPATH="$B/vllm-torchtpu:$B/tpu-sync:$B/site-packages:$B/vllm_bench:${PYTHONPATH:-}"
@@ -676,6 +698,14 @@ spec:
                 OUT="${CDK_OUTPUT_DIR:-/tmp/torchtpu_vllm_bench}"
                 mkdir -p "$OUT"
                 MY_IP=$(hostname -i | awk '{print $1}')
+                IP_LOCAL_PORT_RANGE=$(cat /proc/sys/net/ipv4/ip_local_port_range 2>/dev/null || echo unknown)
+                {
+                  echo "host=$(hostname) ip=$MY_IP role=initiator"
+                  echo "nofile: $OLD_NOFILE -> $NEW_NOFILE (hard=$HARD_NOFILE -> $NEW_HARD_NOFILE)"
+                  echo "ip_local_port_range: $IP_LOCAL_PORT_RANGE"
+                  echo "vm.max_map_count: $(cat /proc/sys/vm/max_map_count 2>/dev/null || echo unknown)"
+                } > "$OUT/sys_limits.txt"
+                echo "[initiator] nofile: $OLD_NOFILE -> $NEW_NOFILE (hard=$HARD_NOFILE -> $NEW_HARD_NOFILE), ip_local_port_range: $IP_LOCAL_PORT_RANGE"
 
                 BG_PIDS=()
                 cleanup() {
