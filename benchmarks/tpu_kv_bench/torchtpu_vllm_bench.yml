@@ -31,7 +31,9 @@
 #   MAX_MODEL_LEN, GPU_MEM_UTIL, KV_CACHE_DTYPE, BLOCK_SIZE, HOST_CACHE_GB,
 #   LOCAL_BUFFER_MB, TENT_PROTOCOL, TENT_CONNECTIONS, TRANSFER_THREADS,
 #   UNIFIED_BLOCK_POOL, ATTENTION_BACKEND, NUM_GPU_BLOCKS_OVERRIDE, MAX_NUM_SEQS,
-#   MAX_NUM_BATCHED_TOKENS, COMPILE_SIZES, USE_MOE_SPARSE_CORE, KV_POOL_GROUP,
+#   MAX_NUM_BATCHED_TOKENS, PREFILL_MAX_NUM_BATCHED_TOKENS,
+#   DECODE_MAX_NUM_BATCHED_TOKENS, COMPILE_SIZES, PREFILL_COMPILE_SIZES,
+#   DECODE_COMPILE_SIZES, USE_MOE_SPARSE_CORE, KV_POOL_GROUP,
 #   ROUTER_POLICY, DECODE_ROUTING, RAIDEN_ADMISSION_FLAG, CHECK_COHERENCE,
 #   COHERENCE_PREFIX_TOKENS, ENABLE_XPROF, XPROF_START_DELAY_S, XPROF_DURATION_S,
 #   SCENARIOS, QPS, HF_TOKEN, VLLM_EXTRA_ARGS, BENCH_ARGS, CPU, MEMORY.
@@ -149,7 +151,11 @@ spec:
                 NUM_GPU_BLOCKS_OVERRIDE="{{ .NUM_GPU_BLOCKS_OVERRIDE | default "" }}"
                 MAX_NUM_SEQS="{{ .MAX_NUM_SEQS | default "" }}"
                 MAX_NUM_BATCHED_TOKENS="{{ .MAX_NUM_BATCHED_TOKENS | default "16384" }}"
+                PREFILL_MAX_NUM_BATCHED_TOKENS="{{ .PREFILL_MAX_NUM_BATCHED_TOKENS | default "" }}"
+                DECODE_MAX_NUM_BATCHED_TOKENS="{{ .DECODE_MAX_NUM_BATCHED_TOKENS | default "" }}"
                 COMPILE_SIZES="{{ .COMPILE_SIZES | default "16384" }}"
+                PREFILL_COMPILE_SIZES="{{ .PREFILL_COMPILE_SIZES | default "" }}"
+                DECODE_COMPILE_SIZES="{{ .DECODE_COMPILE_SIZES | default "16,64" }}"
                 USE_MOE_SPARSE_CORE_CFG="{{ .USE_MOE_SPARSE_CORE | default "0" }}"
                 KV_POOL_GROUP="{{ .KV_POOL_GROUP | default "xpyd-qwen35-pool" }}"
                 RAIDEN_ADMISSION_FLAG="{{ .RAIDEN_ADMISSION_FLAG | default "TPU_RAIDEN_QWEN35_ADMISSION" }}"
@@ -162,10 +168,15 @@ spec:
                   [ -z "$MAX_MODEL_LEN" ] && MAX_MODEL_LEN="12288"
                   [ -z "$GPU_MEM_UTIL" ] && GPU_MEM_UTIL="0.85"
                   [ -z "$BLOCK_SIZE" ] && BLOCK_SIZE="1024"
-                  [ -z "$HOST_CACHE_GB" ] && HOST_CACHE_GB="12"
+                  [ -z "$HOST_CACHE_GB" ] && HOST_CACHE_GB="8"
                   [ -z "$ATTENTION_BACKEND" ] && ATTENTION_BACKEND="CUSTOM"
                   [ -z "$NUM_GPU_BLOCKS_OVERRIDE" ] && NUM_GPU_BLOCKS_OVERRIDE="128"
                   [ -z "$MAX_NUM_SEQS" ] && MAX_NUM_SEQS="16"
+                  [ -z "$PREFILL_COMPILE_SIZES" ] && PREFILL_COMPILE_SIZES="$COMPILE_SIZES"
+                  [ -z "$PREFILL_MAX_NUM_BATCHED_TOKENS" ] && PREFILL_MAX_NUM_BATCHED_TOKENS="$MAX_NUM_BATCHED_TOKENS"
+                  if [ -z "$DECODE_MAX_NUM_BATCHED_TOKENS" ]; then
+                    DECODE_MAX_NUM_BATCHED_TOKENS=$(tr ',' '\n' <<<"$DECODE_COMPILE_SIZES" | tr -d ' ' | grep -v '^$' | sort -n | tail -n 1)
+                  fi
                 else
                   [ -z "$MODEL" ] && MODEL="Qwen/Qwen3-32B"
                   [ -z "$MAX_MODEL_LEN" ] && MAX_MODEL_LEN="16384"
@@ -308,6 +319,8 @@ spec:
                     RAIDEN_CTRL_BASE=27000
                     RAIDEN_DISPATCH_BASE=27100
                     RAIDEN_KV_PORT=9100
+                    ROLE_COMPILE_SIZES="$PREFILL_COMPILE_SIZES"
+                    ROLE_MAX_NUM_BATCHED_TOKENS="$PREFILL_MAX_NUM_BATCHED_TOKENS"
                   else
                     POD_ROLE="decode"
                     ROLE_IDX=$(( ${PEER_INDEX:-0} - EXTRA_PREFILLS ))
@@ -317,6 +330,8 @@ spec:
                     RAIDEN_CTRL_BASE=28000
                     RAIDEN_DISPATCH_BASE=28100
                     RAIDEN_KV_PORT=9200
+                    ROLE_COMPILE_SIZES="$DECODE_COMPILE_SIZES"
+                    ROLE_MAX_NUM_BATCHED_TOKENS="$DECODE_MAX_NUM_BATCHED_TOKENS"
                   fi
                   export VLLM_KV_CACHE_LAYOUT="${VLLM_KV_CACHE_LAYOUT:-HND}"
                   export USE_MOE_SPARSE_CORE="$USE_MOE_SPARSE_CORE_CFG"
@@ -324,7 +339,7 @@ spec:
                   export TPU_RAGGED_GATHER_IMPL="${TPU_RAGGED_GATHER_IMPL:-fallback}"
                   export VLLM_XLA_CHECK_RECOMPILATION=0
                   export LIBTPU_INIT_ARGS="${LIBTPU_INIT_ARGS:-} --xla_tpu_scoped_vmem_limit_kib=65536"
-                  COMP_CFG=$(printf '{"backend":"vllm_torchtpu.compilation.tpu_compiler.TpuCompilerAdaptor","compile_sizes":[%s],"inductor_compile_config":{"enable_auto_functionalized_v2":false,"size_asserts":false,"alignment_asserts":false,"scalar_asserts":false}}' "$COMPILE_SIZES")
+                  COMP_CFG=$(printf '{"backend":"vllm_torchtpu.compilation.tpu_compiler.TpuCompilerAdaptor","compile_sizes":[%s],"inductor_compile_config":{"enable_auto_functionalized_v2":false,"size_asserts":false,"alignment_asserts":false,"scalar_asserts":false}}' "$ROLE_COMPILE_SIZES")
                   COMMON_ARGS+=(
                     --port "$PORT"
                     --trust-remote-code
@@ -338,7 +353,7 @@ spec:
                     --no-async-scheduling
                     --enable-prompt-tokens-details
                     --no-enable-log-requests
-                    --max-num-batched-tokens "$MAX_NUM_BATCHED_TOKENS"
+                    --max-num-batched-tokens "$ROLE_MAX_NUM_BATCHED_TOKENS"
                     --compilation-config "$COMP_CFG"
                   )
                   case "$BACKEND" in
@@ -590,7 +605,9 @@ spec:
                 NUM_GPU_BLOCKS_OVERRIDE="{{ .NUM_GPU_BLOCKS_OVERRIDE | default "" }}"
                 MAX_NUM_SEQS="{{ .MAX_NUM_SEQS | default "" }}"
                 MAX_NUM_BATCHED_TOKENS="{{ .MAX_NUM_BATCHED_TOKENS | default "16384" }}"
+                PREFILL_MAX_NUM_BATCHED_TOKENS="{{ .PREFILL_MAX_NUM_BATCHED_TOKENS | default "" }}"
                 COMPILE_SIZES="{{ .COMPILE_SIZES | default "16384" }}"
+                PREFILL_COMPILE_SIZES="{{ .PREFILL_COMPILE_SIZES | default "" }}"
                 USE_MOE_SPARSE_CORE_CFG="{{ .USE_MOE_SPARSE_CORE | default "0" }}"
                 KV_POOL_GROUP="{{ .KV_POOL_GROUP | default "xpyd-qwen35-pool" }}"
                 ROUTER_POLICY="{{ .ROUTER_POLICY | default "round_robin" }}"
@@ -616,10 +633,12 @@ spec:
                   [ -z "$MAX_MODEL_LEN" ] && MAX_MODEL_LEN="12288"
                   [ -z "$GPU_MEM_UTIL" ] && GPU_MEM_UTIL="0.85"
                   [ -z "$BLOCK_SIZE" ] && BLOCK_SIZE="1024"
-                  [ -z "$HOST_CACHE_GB" ] && HOST_CACHE_GB="12"
+                  [ -z "$HOST_CACHE_GB" ] && HOST_CACHE_GB="8"
                   [ -z "$ATTENTION_BACKEND" ] && ATTENTION_BACKEND="CUSTOM"
                   [ -z "$NUM_GPU_BLOCKS_OVERRIDE" ] && NUM_GPU_BLOCKS_OVERRIDE="128"
                   [ -z "$MAX_NUM_SEQS" ] && MAX_NUM_SEQS="16"
+                  [ -z "$PREFILL_COMPILE_SIZES" ] && PREFILL_COMPILE_SIZES="$COMPILE_SIZES"
+                  [ -z "$PREFILL_MAX_NUM_BATCHED_TOKENS" ] && PREFILL_MAX_NUM_BATCHED_TOKENS="$MAX_NUM_BATCHED_TOKENS"
                   [ -z "$CHECK_COHERENCE" ] && CHECK_COHERENCE="1"
                   [ -z "$QPS" ] && QPS=$(python3 -c "print(f'{1.5 * int($NUM_PREFILL):.2f}')")
                 else
@@ -818,7 +837,7 @@ spec:
                   export TPU_RAGGED_GATHER_IMPL="${TPU_RAGGED_GATHER_IMPL:-fallback}"
                   export VLLM_XLA_CHECK_RECOMPILATION=0
                   export LIBTPU_INIT_ARGS="${LIBTPU_INIT_ARGS:-} --xla_tpu_scoped_vmem_limit_kib=65536"
-                  COMP_CFG=$(printf '{"backend":"vllm_torchtpu.compilation.tpu_compiler.TpuCompilerAdaptor","compile_sizes":[%s],"inductor_compile_config":{"enable_auto_functionalized_v2":false,"size_asserts":false,"alignment_asserts":false,"scalar_asserts":false}}' "$COMPILE_SIZES")
+                  COMP_CFG=$(printf '{"backend":"vllm_torchtpu.compilation.tpu_compiler.TpuCompilerAdaptor","compile_sizes":[%s],"inductor_compile_config":{"enable_auto_functionalized_v2":false,"size_asserts":false,"alignment_asserts":false,"scalar_asserts":false}}' "$PREFILL_COMPILE_SIZES")
                   COMMON_ARGS+=(
                     --trust-remote-code
                     --enable-expert-parallel
@@ -831,7 +850,7 @@ spec:
                     --no-async-scheduling
                     --enable-prompt-tokens-details
                     --no-enable-log-requests
-                    --max-num-batched-tokens "$MAX_NUM_BATCHED_TOKENS"
+                    --max-num-batched-tokens "$PREFILL_MAX_NUM_BATCHED_TOKENS"
                     --compilation-config "$COMP_CFG"
                   )
                   case "$BACKEND" in
@@ -958,9 +977,9 @@ spec:
                   )
                   if [ "$MODE" = "xpyd_multi" ]; then
                     if [ -z "$BENCH_ARGS" ]; then
-                      SCALED_PROMPTS=$(( 80 + 160 * NUM_PREFILL ))
-                      SCALED_CONC=$(( 16 * NUM_PREFILL ))
-                      BENCH_ARGS="--scenarios ${SCENARIOS:-shared_prefix_offload} --num-prefixes 80 --prefix-tokens 9216 --suffix-tokens 128 --output-tokens 128 --num-prompts ${SCALED_PROMPTS} --max-concurrency ${SCALED_CONC} --qps ${QPS} --ttft-slo-ms 2000 --tpot-slo-ms 50"
+                      SCALED_PROMPTS=$(( 120 + 120 * NUM_PREFILL ))
+                      SCALED_CONC=$(( 8 * NUM_PREFILL ))
+                      BENCH_ARGS="--scenarios ${SCENARIOS:-shared_prefix_offload} --prefix-order uniform_random --num-prefixes 120 --prefix-tokens 9216 --suffix-tokens 128 --output-tokens 128 --num-prompts ${SCALED_PROMPTS} --max-concurrency ${SCALED_CONC} --qps ${QPS} --ttft-slo-ms 2000 --tpot-slo-ms 50"
                     fi
                   else
                     if [ -z "$BENCH_ARGS" ]; then

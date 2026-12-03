@@ -120,12 +120,19 @@ def gen_shared_prefix_offload(
     num_prompts: int = 80,
     request_rate: float = 2.0,
     seed: int = 42,
+    prefix_order: str = "cyclic",
 ) -> List[ServeRequest]:
     """Multi-prefix shared offloading workload sized to overflow HBM and hit DRAM.
 
-    Cycles across `num_prefixes` distinct long prefixes (so HBM LRU evicts older
-    prefixes before they return, forcing external host/cluster DRAM loads).
+    - `prefix_order="cyclic"` (default): rotates across all `num_prefixes` with
+      per-round parity shift (backwards compatible).
+    - `prefix_order="uniform_random"`: emits every prefix once in deterministic
+      shuffled order during `phase="warm"`, then samples `phase="main"`
+      uniformly at random (`rng.randrange(num_prefixes)`) to avoid strict
+      cyclic-LRU 0% thrashing when working_set > cache_capacity.
     """
+    if prefix_order not in ("cyclic", "uniform_random"):
+        raise ValueError(f"Unsupported prefix_order={prefix_order!r}")
     rng = random.Random(seed)
     chunk_tok = 512
     chunks_per_prefix = max(1, prefix_tokens // chunk_tok)
@@ -134,14 +141,21 @@ def gen_shared_prefix_offload(
         parts = [_make_block_text(10000 + p * 1000 + c, chunk_tok) for c in range(chunks_per_prefix)]
         prefixes.append(" ".join(parts))
 
+    warm_order = list(range(num_prefixes))
+    if prefix_order == "uniform_random":
+        rng.shuffle(warm_order)
+
     reqs: List[ServeRequest] = []
     t = 0.0
     for i in range(num_prompts):
         if i > 0 and request_rate > 0:
             t += rng.expovariate(request_rate)
-        # Rotate prefix parity each round so even num_prefixes do not stay
-        # pinned to the same pod under 2-pod round_robin routing.
-        p_idx = (i + (i // num_prefixes)) % num_prefixes
+        if prefix_order == "uniform_random":
+            p_idx = warm_order[i] if i < num_prefixes else rng.randrange(num_prefixes)
+        else:
+            # Rotate prefix parity each round so even num_prefixes do not stay
+            # pinned to the same pod under 2-pod round_robin routing.
+            p_idx = (i + (i // num_prefixes)) % num_prefixes
         suffix = _make_block_text(900000 + i, suffix_tokens)
         reqs.append(
             ServeRequest(
@@ -1182,6 +1196,20 @@ async def run_self_test_mock() -> None:
         assert _is_degenerate_repetition("hello " * 20) is True
         assert _is_degenerate_repetition("The capital city of France is Paris.") is False
 
+        # Verify uniform_random warms every prefix once and samples deterministically.
+        ur1 = gen_shared_prefix_offload(
+            num_prefixes=5, prefix_tokens=512, suffix_tokens=32, output_tokens=4,
+            num_prompts=15, request_rate=20.0, seed=7, prefix_order="uniform_random",
+        )
+        ur2 = gen_shared_prefix_offload(
+            num_prefixes=5, prefix_tokens=512, suffix_tokens=32, output_tokens=4,
+            num_prompts=15, request_rate=20.0, seed=7, prefix_order="uniform_random",
+        )
+        assert [r.prompt for r in ur1] == [r.prompt for r in ur2]
+        warm_prefixes = {r.prompt[:128] for r in ur1[:5]}
+        assert len(warm_prefixes) == 5 and all(r.phase == "warm" for r in ur1[:5])
+        assert all(r.phase == "main" and r.prompt[:128] in warm_prefixes for r in ur1[5:])
+
         reqs = gen_shared_prefix_offload(
             num_prefixes=3, prefix_tokens=1024, suffix_tokens=64, output_tokens=6,
             num_prompts=12, request_rate=20.0,
@@ -1256,6 +1284,12 @@ def main() -> None:
     p.add_argument("--trace-dir", default="/opt/mooncake-vllm/traces")
     p.add_argument("--num-prompts", type=int, default=60)
     p.add_argument("--num-prefixes", type=int, default=8)
+    p.add_argument(
+        "--prefix-order",
+        choices=("cyclic", "uniform_random"),
+        default="cyclic",
+        help="Prefix access order for shared_prefix_offload (default: cyclic)",
+    )
     p.add_argument("--prefix-tokens", type=int, default=8192)
     p.add_argument("--suffix-tokens", type=int, default=128)
     p.add_argument("--output-tokens", type=int, default=128)
@@ -1397,6 +1431,7 @@ def main() -> None:
                 num_prompts=args.num_prompts,
                 request_rate=args.qps,
                 seed=args.seed,
+                prefix_order=args.prefix_order,
             )
         elif scen == "multiturn_chat":
             reqs = gen_multiturn_chat(
