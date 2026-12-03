@@ -406,41 +406,80 @@ def _summarize_server_metrics(prom_delta: Dict[str, float]) -> Dict[str, Any]:
     }
 
 
-def _send_completion_text_sync(
+def _post_json_sync(
     endpoint: str,
-    model: str,
-    prompt: str,
+    path: str,
+    payload_obj: Dict[str, Any],
     *,
-    max_tokens: int = 48,
     timeout_s: float = 180.0,
-) -> Tuple[int, str, Dict[str, Any]]:
-    """Send one greedy non-streaming /v1/completions request for coherence checks."""
+) -> Tuple[int, str]:
     url = endpoint if "://" in endpoint else f"http://{endpoint}"
     u = urlparse(url)
     host = u.hostname or "127.0.0.1"
     port = int(u.port or 8000)
-    payload = json.dumps(
-        {
-            "model": model,
-            "prompt": prompt,
-            "max_tokens": max_tokens,
-            "temperature": 0.0,
-            "stream": False,
-        }
-    ).encode("utf-8")
+    payload = json.dumps(payload_obj).encode("utf-8")
     conn = http.client.HTTPConnection(host, port, timeout=timeout_s)
     try:
         conn.request(
             "POST",
-            "/v1/completions",
+            path,
             body=payload,
             headers={"Content-Type": "application/json", "Content-Length": str(len(payload))},
         )
         resp = conn.getresponse()
         body = resp.read().decode("utf-8", errors="replace")
-        status = int(resp.status)
+        return int(resp.status), body
     finally:
         conn.close()
+
+
+def _send_completion_text_sync(
+    endpoint: str,
+    model: str,
+    prompt: str,
+    *,
+    max_tokens: int = 128,
+    timeout_s: float = 180.0,
+) -> Tuple[int, str, Dict[str, Any]]:
+    """Send one greedy non-streaming probe via /v1/chat/completions with
+    `enable_thinking=False` (matching Qwen3.5 disagg smoke), falling back to
+    /v1/completions if the server has no chat template."""
+    chat_payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens,
+        "temperature": 0.0,
+        "stream": False,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+    status, body = _post_json_sync(
+        endpoint, "/v1/chat/completions", chat_payload, timeout_s=timeout_s
+    )
+    if status == 200:
+        data = json.loads(body)
+        choices = data.get("choices") or []
+        msg = choices[0].get("message") if choices and isinstance(choices[0], dict) else {}
+        text = str((msg or {}).get("content") or "")
+        # Some reasoning parsers leave final answer in content or reasoning_content.
+        if not text.strip() and isinstance(msg, dict):
+            text = str(msg.get("reasoning_content") or "")
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        return status, text, usage
+
+    if status not in (400, 404, 405, 422):
+        return status, body[:300], {}
+
+    # Fallback for base models / endpoints without chat template support.
+    comp_payload = {
+        "model": model,
+        "prompt": prompt,
+        "max_tokens": max(max_tokens, 256),
+        "temperature": 0.0,
+        "stream": False,
+    }
+    status, body = _post_json_sync(
+        endpoint, "/v1/completions", comp_payload, timeout_s=timeout_s
+    )
     if status != 200:
         return status, body[:300], {}
     data = json.loads(body)
@@ -448,6 +487,12 @@ def _send_completion_text_sync(
     text = str(choices[0].get("text", "")) if choices else ""
     usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
     return status, text, usage
+
+
+def _strip_think_blocks(text: str) -> str:
+    """Remove completed <think>...</think> blocks when inspecting final answers."""
+    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+    return cleaned if cleaned else text.strip()
 
 
 def _is_degenerate_repetition(text: str) -> bool:
@@ -481,17 +526,17 @@ def run_coherence_check(
     probes = [
         (
             "short_factual",
-            "Answer in one word. The capital city of France is",
+            "What is the capital city of France? Answer only the city name.",
             ("paris",),
         ),
         (
             "long_prefix_cold",
-            f"{long_prefix}\n\nQuestion: What is the capital city of Japan? Answer in one word:",
+            f"{long_prefix}\n\nQuestion: What is the capital city of Japan? Answer only the city name.",
             ("tokyo",),
         ),
         (
             "long_prefix_warm_repeat",
-            f"{long_prefix}\n\nQuestion: What is 7 multiplied by 8? Answer with the number:",
+            f"{long_prefix}\n\nQuestion: What is 7 multiplied by 8? Answer only the number.",
             ("56", "fifty-six", "fifty six"),
         ),
     ]
@@ -501,16 +546,23 @@ def run_coherence_check(
     for name, prompt, expected_any in probes:
         t0 = time.perf_counter()
         status, text, usage = _send_completion_text_sync(
-            endpoint, model, prompt, max_tokens=48
+            endpoint, model, prompt, max_tokens=128
         )
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        lower = text.lower()
-        non_empty = bool(text.strip())
+        answer_text = _strip_think_blocks(text)
+        lower = answer_text.lower()
+        non_empty = bool(answer_text.strip())
         matched = any(tok in lower for tok in expected_any)
-        degenerate = _is_degenerate_repetition(text)
+        degenerate = _is_degenerate_repetition(answer_text)
         passed = (status == 200) and non_empty and matched and not degenerate
         if not passed:
             all_passed = False
+        details = usage.get("prompt_tokens_details")
+        cached_tokens = (
+            int(details["cached_tokens"])
+            if isinstance(details, dict) and isinstance(details.get("cached_tokens"), int)
+            else 0
+        )
         rec = {
             "probe": name,
             "status": status,
@@ -519,14 +571,15 @@ def run_coherence_check(
             "degenerate_repetition": degenerate,
             "elapsed_ms": elapsed_ms,
             "prompt_tokens": int(usage.get("prompt_tokens", 0)),
+            "cached_tokens": cached_tokens,
             "completion_tokens": int(usage.get("completion_tokens", 0)),
-            "output_preview": text.strip()[:200],
+            "output_preview": answer_text[:200],
         }
         records.append(rec)
         print(
             f"[coherence] {name}: passed={passed} status={status} "
-            f"prompt_toks={rec['prompt_tokens']} ms={elapsed_ms:.1f} "
-            f"out={rec['output_preview']!r}",
+            f"prompt_toks={rec['prompt_tokens']} cached_toks={cached_tokens} "
+            f"ms={elapsed_ms:.1f} out={rec['output_preview']!r}",
             flush=True,
         )
     return {"passed": all_passed, "probes": records}
@@ -1029,6 +1082,36 @@ async def run_self_test_mock() -> None:
                 return
 
             payload = json.loads(body.decode("utf-8"))
+            if path == "/v1/chat/completions":
+                assert payload.get("chat_template_kwargs") == {"enable_thinking": False}, payload
+                messages = payload.get("messages") or []
+                prompt = str(messages[-1].get("content", "")) if messages else ""
+                low = prompt.lower()
+                if "france" in low:
+                    ans = "Paris"
+                elif "japan" in low:
+                    ans = "Tokyo"
+                elif "multiplied by 8" in low:
+                    ans = "56"
+                else:
+                    ans = "ok"
+                resp_body = json.dumps(
+                    {
+                        "choices": [{"message": {"role": "assistant", "content": ans}}],
+                        "usage": {
+                            "prompt_tokens": max(8, len(prompt.split())),
+                            "completion_tokens": 1,
+                            "prompt_tokens_details": {"cached_tokens": 256 if "multiplied" in low else 0},
+                        },
+                    }
+                ).encode("utf-8")
+                writer.write(
+                    f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(resp_body)}\r\nConnection: close\r\n\r\n".encode()
+                    + resp_body
+                )
+                await writer.drain()
+                return
+
             prompt = payload.get("prompt", "")
             if not payload.get("stream", True):
                 low = prompt.lower()
