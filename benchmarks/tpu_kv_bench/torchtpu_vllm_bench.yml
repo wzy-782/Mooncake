@@ -30,7 +30,8 @@
 #   IMAGE, MODE, BACKEND, PEERS, NUM_PREFILL, NUM_DECODE, MODEL, TP_SIZE,
 #   MAX_MODEL_LEN, GPU_MEM_UTIL, KV_CACHE_DTYPE, BLOCK_SIZE, HOST_CACHE_GB,
 #   LOCAL_BUFFER_MB, TENT_PROTOCOL, TENT_CONNECTIONS, TRANSFER_THREADS,
-#   UNIFIED_BLOCK_POOL, ATTENTION_BACKEND, NUM_GPU_BLOCKS_OVERRIDE, MAX_NUM_SEQS,
+#   MOONCAKE_METADATA_SERVER, UNIFIED_BLOCK_POOL, ATTENTION_BACKEND,
+#   NUM_GPU_BLOCKS_OVERRIDE, MAX_NUM_SEQS,
 #   MAX_NUM_BATCHED_TOKENS, PREFILL_MAX_NUM_BATCHED_TOKENS,
 #   DECODE_MAX_NUM_BATCHED_TOKENS, COMPILE_SIZES, PREFILL_COMPILE_SIZES,
 #   DECODE_COMPILE_SIZES, USE_MOE_SPARSE_CORE, KV_POOL_GROUP,
@@ -153,6 +154,7 @@ spec:
                 TENT_PROTOCOL="{{ .TENT_PROTOCOL | default "hp_tcp" }}"
                 TENT_CONNECTIONS="{{ .TENT_CONNECTIONS | default "8" }}"
                 TRANSFER_THREADS="{{ .TRANSFER_THREADS | default "4" }}"
+                MOONCAKE_METADATA_SERVER="{{ .MOONCAKE_METADATA_SERVER | default "P2PHANDSHAKE" }}"
                 UNIFIED_BLOCK_POOL="{{ .UNIFIED_BLOCK_POOL | default "1" }}"
                 ATTENTION_BACKEND="{{ .ATTENTION_BACKEND | default "" }}"
                 NUM_GPU_BLOCKS_OVERRIDE="{{ .NUM_GPU_BLOCKS_OVERRIDE | default "" }}"
@@ -271,11 +273,18 @@ spec:
                       ;;
                     mooncake)
                       wait_tcp "$INIT_IP" 50051
-                      wait_tcp "$INIT_IP" 8080
+                      if [ "$MOONCAKE_METADATA_SERVER" = "http" ]; then
+                        RESOLVED_METADATA_SERVER="http://${INIT_IP}:8080/metadata"
+                      else
+                        RESOLVED_METADATA_SERVER="$MOONCAKE_METADATA_SERVER"
+                      fi
+                      case "$RESOLVED_METADATA_SERVER" in
+                        http://*) wait_tcp "$INIT_IP" 8080 ;;
+                      esac
                       # Divide host DRAM budget across TP ranks so per-pod total matches Raiden's cpu_bytes_to_use.
                       PER_RANK_SEG_BYTES=$(( HOST_CACHE_GB * 1073741824 / TP_SIZE ))
-                      KV_CFG=$(printf '{"kv_connector":"TPUMooncakeOffloadingConnector","kv_connector_module_path":"vllm_torchtpu.offload.mooncake_connector","kv_role":"kv_both","kv_connector_extra_config":{"master_server_address":"%s:50051","metadata_server":"http://%s:8080/metadata","protocol":"%s","global_segment_size":%d,"local_buffer_size":"%sMB","tent_connections":%s,"transfer_threads":%s,"local_hostname":"%s"}}' \
-                        "$INIT_IP" "$INIT_IP" "$TENT_PROTOCOL" "$PER_RANK_SEG_BYTES" "$LOCAL_BUFFER_MB" "$TENT_CONNECTIONS" "$TRANSFER_THREADS" "$MY_IP")
+                      KV_CFG=$(printf '{"kv_connector":"TPUMooncakeOffloadingConnector","kv_connector_module_path":"vllm_torchtpu.offload.mooncake_connector","kv_role":"kv_both","kv_connector_extra_config":{"master_server_address":"%s:50051","metadata_server":"%s","protocol":"%s","global_segment_size":%d,"local_buffer_size":"%sMB","tent_connections":%s,"transfer_threads":%s,"local_hostname":"%s"}}' \
+                        "$INIT_IP" "$RESOLVED_METADATA_SERVER" "$TENT_PROTOCOL" "$PER_RANK_SEG_BYTES" "$LOCAL_BUFFER_MB" "$TENT_CONNECTIONS" "$TRANSFER_THREADS" "$MY_IP")
                       KV_ARGS=(--kv-transfer-config "$KV_CFG")
                       ;;
                     raiden)
@@ -366,7 +375,14 @@ spec:
                   case "$BACKEND" in
                     mooncake)
                       wait_tcp "$INIT_IP" 50051
-                      wait_tcp "$INIT_IP" 8080
+                      if [ "$MOONCAKE_METADATA_SERVER" = "http" ]; then
+                        RESOLVED_METADATA_SERVER="http://${INIT_IP}:8080/metadata"
+                      else
+                        RESOLVED_METADATA_SERVER="$MOONCAKE_METADATA_SERVER"
+                      fi
+                      case "$RESOLVED_METADATA_SERVER" in
+                        http://*) wait_tcp "$INIT_IP" 8080 ;;
+                      esac
                       PER_RANK_SEG_BYTES=$(( HOST_CACHE_GB * 1073741824 / TP_SIZE ))
                       if [ "$KV_ROLE" = "kv_producer" ]; then
                         P2P_EXTRA=$(printf '{"protocol":"%s","ctrl_port":27600,"tent_connections":%s,"transfer_threads":%s,"local_hostname":"%s"}' \
@@ -375,8 +391,8 @@ spec:
                         P2P_EXTRA=$(printf '{"protocol":"%s","tent_connections":%s,"transfer_threads":%s,"local_hostname":"%s"}' \
                           "$TENT_PROTOCOL" "$TENT_CONNECTIONS" "$TRANSFER_THREADS" "$MY_IP")
                       fi
-                      KV_CFG=$(printf '{"kv_connector":"TPUMultiConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector","kv_role":"%s","kv_connector_extra_config":{"connectors":[{"kv_connector":"TPUMooncakeConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.mooncake_connector","kv_role":"%s","kv_connector_extra_config":%s},{"kv_connector":"TPUMooncakeOffloadingConnector","kv_connector_module_path":"vllm_torchtpu.offload.mooncake_connector","kv_role":"kv_both","kv_connector_extra_config":{"master_server_address":"%s:50051","metadata_server":"http://%s:8080/metadata","protocol":"%s","global_segment_size":%d,"local_buffer_size":"%sMB","tent_connections":%s,"transfer_threads":%s,"local_hostname":"%s"}}]}}' \
-                        "$KV_ROLE" "$KV_ROLE" "$P2P_EXTRA" "$INIT_IP" "$INIT_IP" "$TENT_PROTOCOL" "$PER_RANK_SEG_BYTES" "$LOCAL_BUFFER_MB" "$TENT_CONNECTIONS" "$TRANSFER_THREADS" "$MY_IP")
+                      KV_CFG=$(printf '{"kv_connector":"TPUMultiConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector","kv_role":"%s","kv_connector_extra_config":{"connectors":[{"kv_connector":"TPUMooncakeConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.mooncake_connector","kv_role":"%s","kv_connector_extra_config":%s},{"kv_connector":"TPUMooncakeOffloadingConnector","kv_connector_module_path":"vllm_torchtpu.offload.mooncake_connector","kv_role":"kv_both","kv_connector_extra_config":{"master_server_address":"%s:50051","metadata_server":"%s","protocol":"%s","global_segment_size":%d,"local_buffer_size":"%sMB","tent_connections":%s,"transfer_threads":%s,"local_hostname":"%s"}}]}}' \
+                        "$KV_ROLE" "$KV_ROLE" "$P2P_EXTRA" "$INIT_IP" "$RESOLVED_METADATA_SERVER" "$TENT_PROTOCOL" "$PER_RANK_SEG_BYTES" "$LOCAL_BUFFER_MB" "$TENT_CONNECTIONS" "$TRANSFER_THREADS" "$MY_IP")
                       KV_ARGS=(--kv-transfer-config "$KV_CFG")
                       ;;
                     raiden_local|raiden_global)
@@ -622,6 +638,7 @@ spec:
                 TENT_PROTOCOL="{{ .TENT_PROTOCOL | default "hp_tcp" }}"
                 TENT_CONNECTIONS="{{ .TENT_CONNECTIONS | default "8" }}"
                 TRANSFER_THREADS="{{ .TRANSFER_THREADS | default "4" }}"
+                MOONCAKE_METADATA_SERVER="{{ .MOONCAKE_METADATA_SERVER | default "P2PHANDSHAKE" }}"
                 UNIFIED_BLOCK_POOL="{{ .UNIFIED_BLOCK_POOL | default "1" }}"
                 ATTENTION_BACKEND="{{ .ATTENTION_BACKEND | default "" }}"
                 NUM_GPU_BLOCKS_OVERRIDE="{{ .NUM_GPU_BLOCKS_OVERRIDE | default "" }}"
@@ -773,18 +790,33 @@ spec:
                 }
 
                 # 1. Start distributed control plane for offload_cluster and xpyd_multi backends.
+                if [ "$MOONCAKE_METADATA_SERVER" = "http" ]; then
+                  RESOLVED_METADATA_SERVER="http://${MY_IP}:8080/metadata"
+                else
+                  RESOLVED_METADATA_SERVER="$MOONCAKE_METADATA_SERVER"
+                fi
                 if { [ "$MODE" = "offload_cluster" ] || [ "$MODE" = "xpyd_multi" ]; } && [ "$BACKEND" = "mooncake" ]; then
+                  MASTER_HTTP_ARGS=(--enable_http_metadata_server=false)
+                  case "$RESOLVED_METADATA_SERVER" in
+                    http://*)
+                      MASTER_HTTP_ARGS=(
+                        --enable_http_metadata_server=true
+                        --http_metadata_server_host=0.0.0.0
+                        --http_metadata_server_port=8080
+                      )
+                      ;;
+                  esac
                   "$B/bin/mooncake_master" \
                     --rpc_port=50051 \
-                    --enable_http_metadata_server=true \
-                    --http_metadata_server_host=0.0.0.0 \
-                    --http_metadata_server_port=8080 \
+                    "${MASTER_HTTP_ARGS[@]}" \
                     --eviction_ratio=0.10 \
                     --eviction_high_watermark_ratio=0.85 \
                     >"$OUT/mooncake_master.log" 2>&1 &
                   BG_PIDS+=($!)
                   wait_tcp 127.0.0.1 50051
-                  wait_tcp 127.0.0.1 8080
+                  case "$RESOLVED_METADATA_SERVER" in
+                    http://*) wait_tcp 127.0.0.1 8080 ;;
+                  esac
                 elif { [ "$MODE" = "offload_cluster" ] && [ "$BACKEND" = "raiden" ]; } \
                   || { [ "$MODE" = "xpyd_multi" ] && [ "$BACKEND" = "raiden_global" ]; }; then
                   "$B/bin/global_registry_server" --port=50051 \
@@ -823,8 +855,8 @@ spec:
                     baseline) ;;
                     mooncake)
                       PER_RANK_SEG_BYTES=$(( HOST_CACHE_GB * 1073741824 / TP_SIZE ))
-                      KV_CFG=$(printf '{"kv_connector":"TPUMooncakeOffloadingConnector","kv_connector_module_path":"vllm_torchtpu.offload.mooncake_connector","kv_role":"kv_both","kv_connector_extra_config":{"master_server_address":"%s:50051","metadata_server":"http://%s:8080/metadata","protocol":"%s","global_segment_size":%d,"local_buffer_size":"%sMB","tent_connections":%s,"transfer_threads":%s,"local_hostname":"%s"}}' \
-                        "$MY_IP" "$MY_IP" "$TENT_PROTOCOL" "$PER_RANK_SEG_BYTES" "$LOCAL_BUFFER_MB" "$TENT_CONNECTIONS" "$TRANSFER_THREADS" "$MY_IP")
+                      KV_CFG=$(printf '{"kv_connector":"TPUMooncakeOffloadingConnector","kv_connector_module_path":"vllm_torchtpu.offload.mooncake_connector","kv_role":"kv_both","kv_connector_extra_config":{"master_server_address":"%s:50051","metadata_server":"%s","protocol":"%s","global_segment_size":%d,"local_buffer_size":"%sMB","tent_connections":%s,"transfer_threads":%s,"local_hostname":"%s"}}' \
+                        "$MY_IP" "$RESOLVED_METADATA_SERVER" "$TENT_PROTOCOL" "$PER_RANK_SEG_BYTES" "$LOCAL_BUFFER_MB" "$TENT_CONNECTIONS" "$TRANSFER_THREADS" "$MY_IP")
                       KV_ARGS=(--kv-transfer-config "$KV_CFG")
                       ;;
                     raiden)
@@ -888,8 +920,8 @@ spec:
                       PER_RANK_SEG_BYTES=$(( HOST_CACHE_GB * 1073741824 / TP_SIZE ))
                       P2P_EXTRA=$(printf '{"protocol":"%s","ctrl_port":27600,"tent_connections":%s,"transfer_threads":%s,"local_hostname":"%s"}' \
                         "$TENT_PROTOCOL" "$TENT_CONNECTIONS" "$TRANSFER_THREADS" "$MY_IP")
-                      KV_CFG=$(printf '{"kv_connector":"TPUMultiConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"TPUMooncakeConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.mooncake_connector","kv_role":"kv_producer","kv_connector_extra_config":%s},{"kv_connector":"TPUMooncakeOffloadingConnector","kv_connector_module_path":"vllm_torchtpu.offload.mooncake_connector","kv_role":"kv_both","kv_connector_extra_config":{"master_server_address":"%s:50051","metadata_server":"http://%s:8080/metadata","protocol":"%s","global_segment_size":%d,"local_buffer_size":"%sMB","tent_connections":%s,"transfer_threads":%s,"local_hostname":"%s"}}]}}' \
-                        "$P2P_EXTRA" "$MY_IP" "$MY_IP" "$TENT_PROTOCOL" "$PER_RANK_SEG_BYTES" "$LOCAL_BUFFER_MB" "$TENT_CONNECTIONS" "$TRANSFER_THREADS" "$MY_IP")
+                      KV_CFG=$(printf '{"kv_connector":"TPUMultiConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"TPUMooncakeConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.mooncake_connector","kv_role":"kv_producer","kv_connector_extra_config":%s},{"kv_connector":"TPUMooncakeOffloadingConnector","kv_connector_module_path":"vllm_torchtpu.offload.mooncake_connector","kv_role":"kv_both","kv_connector_extra_config":{"master_server_address":"%s:50051","metadata_server":"%s","protocol":"%s","global_segment_size":%d,"local_buffer_size":"%sMB","tent_connections":%s,"transfer_threads":%s,"local_hostname":"%s"}}]}}' \
+                        "$P2P_EXTRA" "$MY_IP" "$RESOLVED_METADATA_SERVER" "$TENT_PROTOCOL" "$PER_RANK_SEG_BYTES" "$LOCAL_BUFFER_MB" "$TENT_CONNECTIONS" "$TRANSFER_THREADS" "$MY_IP")
                       KV_ARGS=(--kv-transfer-config "$KV_CFG")
                       ;;
                     raiden_local|raiden_global)
