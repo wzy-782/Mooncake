@@ -23,6 +23,11 @@
 #   benchmarks/tpu_kv_bench/run_torchtpu_vllm_bench.sh MODE=disagg_1p1d BACKEND=mooncake PEERS=1 MODEL=Qwen/Qwen3-32B HF_TOKEN=$HF_TOKEN
 #   benchmarks/tpu_kv_bench/run_torchtpu_vllm_bench.sh MODE=disagg_1p1d BACKEND=raiden PEERS=1 MODEL=Qwen/Qwen3.5-35B-A3B-FP8 HF_TOKEN=$HF_TOKEN
 #
+#   # xPyD scaling (1P1D..4P4D) with TPUMultiConnector (P/D + offload) on Qwen3.5-35B-A3B-FP8:
+#   benchmarks/tpu_kv_bench/run_torchtpu_vllm_bench.sh MODE=xpyd_multi BACKEND=mooncake NUM_PREFILL=2 NUM_DECODE=2 HF_TOKEN=$HF_TOKEN
+#   benchmarks/tpu_kv_bench/run_torchtpu_vllm_bench.sh MODE=xpyd_multi BACKEND=raiden_local NUM_PREFILL=2 NUM_DECODE=2 HF_TOKEN=$HF_TOKEN
+#   benchmarks/tpu_kv_bench/run_torchtpu_vllm_bench.sh MODE=xpyd_multi BACKEND=raiden_global NUM_PREFILL=2 NUM_DECODE=2 HF_TOKEN=$HF_TOKEN
+#
 # Environment overrides:
 #   CDK_HOST, CDK_CLUSTER, PYTHON_BIN, SITE, TPU_SYNC_SITE, VLLM_TORCHTPU,
 #   TRACE_DIR, BUNDLE, CDK_TAGS, CDK_ACK, RSYNC_BWLIMIT, BUNDLE_ONLY=1,
@@ -46,6 +51,33 @@ TRACE_DIR=${TRACE_DIR:-$REPO/FAST25-release/traces}
 [[ -d $TRACE_DIR ]] || TRACE_DIR="$HOME/Mooncake/FAST25-release/traces"
 SSH=(ssh -o BatchMode=yes)
 
+# Normalize MODE=xpyd_multi peer count: PEERS = NUM_PREFILL + NUM_DECODE - 1.
+CDK_ARGS=("$@")
+_arg_mode="" _arg_np="" _arg_nd="" _arg_peers=""
+for _kv in "${CDK_ARGS[@]}"; do
+    case "$_kv" in
+        MODE=*) _arg_mode="${_kv#MODE=}" ;;
+        NUM_PREFILL=*) _arg_np="${_kv#NUM_PREFILL=}" ;;
+        NUM_DECODE=*) _arg_nd="${_kv#NUM_DECODE=}" ;;
+        PEERS=*) _arg_peers="${_kv#PEERS=}" ;;
+    esac
+done
+if [[ "$_arg_mode" == "xpyd_multi" ]]; then
+    _np="${_arg_np:-1}"
+    _nd="${_arg_nd:-1}"
+    if (( _np < 1 || _nd < 1 )); then
+        echo "MODE=xpyd_multi requires NUM_PREFILL>=1 and NUM_DECODE>=1 (got $_np, $_nd)" >&2
+        exit 1
+    fi
+    _expected_peers=$(( _np + _nd - 1 ))
+    if [[ -z "$_arg_peers" ]]; then
+        CDK_ARGS+=("PEERS=$_expected_peers")
+    elif (( _arg_peers != _expected_peers )); then
+        echo "MODE=xpyd_multi requires PEERS=NUM_PREFILL+NUM_DECODE-1 ($_expected_peers), got PEERS=$_arg_peers" >&2
+        exit 1
+    fi
+fi
+
 if [[ -n ${RENDER_ONLY:-} ]]; then
     echo "== RENDER_ONLY=1: syncing recipe $RECIPE to $CDK_HOST (skipping overlay bundle)"
     "${SSH[@]}" "$CDK_HOST" "mkdir -p cloud-devkit/recipes/experimental/$RECIPE"
@@ -60,8 +92,8 @@ printf -- '- name: "%s"\n  owner: "%s"\n  k8s_file: "recipes/experimental/%s/val
 echo "registered $1 in $f"
 SH
     ack=${CDK_ACK:+--agent-code=$CDK_ACK}
-    args=$(printf ' %q' "$@")
-    echo "== cdk recipe render $RECIPE $* (RENDER_ONLY)"
+    args=$(printf ' %q' "${CDK_ARGS[@]}")
+    echo "== cdk recipe render $RECIPE ${CDK_ARGS[*]} (RENDER_ONLY)"
     "${SSH[@]}" "$CDK_HOST" "cdk $ack recipe render $RECIPE$args"
     exit 0
 fi
@@ -304,9 +336,9 @@ SH
 ack=${CDK_ACK:+--agent-code=$CDK_ACK}
 cluster_flag=""
 [[ -n ${CDK_CLUSTER:-} ]] && printf -v cluster_flag ' --cluster %q' "$CDK_CLUSTER"
-args=$(printf ' %q' "$@")
+args=$(printf ' %q' "${CDK_ARGS[@]}")
 
-echo "== 3/4 cdk job create $RECIPE${cluster_flag} $*"
+echo "== 3/4 cdk job create $RECIPE${cluster_flag} ${CDK_ARGS[*]}"
 out=$("${SSH[@]}" "$CDK_HOST" "cdk $ack job create $RECIPE$cluster_flag -t $TAGS \
     --active-deadline-seconds 7200 \
     --map-dir \"\$HOME/mooncake-cdk-torchtpu/bundle:*:/opt/mooncake-torchtpu\"$args" 2>&1) || {

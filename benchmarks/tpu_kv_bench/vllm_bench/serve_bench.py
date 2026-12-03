@@ -336,7 +336,7 @@ def scrape_prometheus_metrics(endpoints: Sequence[str]) -> Dict[str, float]:
             m = _PROM_LINE_RE.match(line.strip())
             if not m:
                 continue
-            name, _, val_s = m.groups()
+            name, labels_s, val_s = m.groups()
             if name.endswith(("_created", "_bucket")):
                 continue
             if not any(name == p or name.startswith(p) for p in wanted_prefixes):
@@ -349,6 +349,12 @@ def scrape_prometheus_metrics(endpoints: Sequence[str]) -> Dict[str, float]:
                 continue
             totals[name] = totals.get(name, 0.0) + val
             gauge_counts[name] = gauge_counts.get(name, 0) + 1
+            if name.startswith("vllm:prompt_tokens_cached_by_source") and labels_s:
+                sm = re.search(r'source="([^"]+)"', labels_s)
+                if sm:
+                    lkey = f"{name}[source={sm.group(1)}]"
+                    totals[lkey] = totals.get(lkey, 0.0) + val
+                    gauge_counts[lkey] = gauge_counts.get(lkey, 0) + 1
 
     # Average usage gauges across pods.
     for g in ("vllm:kv_cache_usage_perc", "vllm:gpu_cache_usage_perc"):
@@ -362,7 +368,8 @@ def diff_prometheus_metrics(
 ) -> Dict[str, float]:
     out: Dict[str, float] = {}
     for k, v_after in after.items():
-        if k.endswith(("_total", "_sum", "_count")):
+        base_k = k.split("[", 1)[0]
+        if base_k.endswith(("_total", "_sum", "_count")):
             out[k] = max(0.0, v_after - before.get(k, 0.0))
         else:
             out[k] = v_after
@@ -375,6 +382,154 @@ def diff_prometheus_metrics(
     e_h = out.get("vllm:external_prefix_cache_hits_total", 0.0)
     out["external_prefix_hit_rate"] = (e_h / e_q) if e_q > 0 else 0.0
     return out
+
+
+def _summarize_server_metrics(prom_delta: Dict[str, float]) -> Dict[str, Any]:
+    return {
+        "hbm_prefix_hit_rate": round(prom_delta.get("hbm_prefix_hit_rate", 0.0), 4),
+        "external_prefix_hit_rate": round(prom_delta.get("external_prefix_hit_rate", 0.0), 4),
+        "hbm_prefix_hits_total": int(prom_delta.get("vllm:prefix_cache_hits_total", 0.0)),
+        "hbm_prefix_queries_total": int(prom_delta.get("vllm:prefix_cache_queries_total", 0.0)),
+        "external_prefix_hits_total": int(prom_delta.get("vllm:external_prefix_cache_hits_total", 0.0)),
+        "external_prefix_queries_total": int(prom_delta.get("vllm:external_prefix_cache_queries_total", 0.0)),
+        "kv_cache_usage_perc": round(
+            prom_delta.get("vllm:kv_cache_usage_perc", prom_delta.get("vllm:gpu_cache_usage_perc", 0.0)),
+            4,
+        ),
+        "preemptions": int(prom_delta.get("vllm:num_preemptions_total", 0.0)),
+        "offload_metrics": {
+            k: round(v, 4)
+            for k, v in sorted(prom_delta.items())
+            if k.startswith(("vllm:kv_offload_", "vllm:prompt_tokens_cached_by_source", "tpu_raiden_"))
+            and v > 0
+        },
+    }
+
+
+def _send_completion_text_sync(
+    endpoint: str,
+    model: str,
+    prompt: str,
+    *,
+    max_tokens: int = 48,
+    timeout_s: float = 180.0,
+) -> Tuple[int, str, Dict[str, Any]]:
+    """Send one greedy non-streaming /v1/completions request for coherence checks."""
+    url = endpoint if "://" in endpoint else f"http://{endpoint}"
+    u = urlparse(url)
+    host = u.hostname or "127.0.0.1"
+    port = int(u.port or 8000)
+    payload = json.dumps(
+        {
+            "model": model,
+            "prompt": prompt,
+            "max_tokens": max_tokens,
+            "temperature": 0.0,
+            "stream": False,
+        }
+    ).encode("utf-8")
+    conn = http.client.HTTPConnection(host, port, timeout=timeout_s)
+    try:
+        conn.request(
+            "POST",
+            "/v1/completions",
+            body=payload,
+            headers={"Content-Type": "application/json", "Content-Length": str(len(payload))},
+        )
+        resp = conn.getresponse()
+        body = resp.read().decode("utf-8", errors="replace")
+        status = int(resp.status)
+    finally:
+        conn.close()
+    if status != 200:
+        return status, body[:300], {}
+    data = json.loads(body)
+    choices = data.get("choices") or []
+    text = str(choices[0].get("text", "")) if choices else ""
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    return status, text, usage
+
+
+def _is_degenerate_repetition(text: str) -> bool:
+    """Detect garbled Mamba/KV state token-loop collapse."""
+    words = re.findall(r"[A-Za-z0-9]+", text.lower())
+    if len(words) < 12:
+        return False
+    # High repetition of a single token (e.g. "the the the...") signals corrupted state.
+    top_count = max(words.count(w) for w in set(words))
+    return (top_count / len(words)) > 0.65 and len(set(words)) <= 3
+
+
+def run_coherence_check(
+    *,
+    endpoint: str,
+    model: str,
+    long_prefix_tokens: int = 4096,
+) -> Dict[str, Any]:
+    """Run deterministic factual prompts across short, cold-long, and warm-long
+    prefixes to verify end-to-end Attention+Mamba P2P and offload correctness."""
+    # Construct a neutral readable filler prefix long enough to cross multiple
+    # 1024-token blocks so both cold P->D and repeated offload->P->D paths execute.
+    filler_unit = (
+        "Reference archive entry: The library catalog lists geography, history, "
+        "astronomy, and mathematics notes for factual verification. "
+    )
+    target_words = max(128, int(long_prefix_tokens * 0.65))
+    reps = max(1, target_words // len(filler_unit.split()))
+    long_prefix = (filler_unit * reps).strip()
+
+    probes = [
+        (
+            "short_factual",
+            "Answer in one word. The capital city of France is",
+            ("paris",),
+        ),
+        (
+            "long_prefix_cold",
+            f"{long_prefix}\n\nQuestion: What is the capital city of Japan? Answer in one word:",
+            ("tokyo",),
+        ),
+        (
+            "long_prefix_warm_repeat",
+            f"{long_prefix}\n\nQuestion: What is 7 multiplied by 8? Answer with the number:",
+            ("56", "fifty-six", "fifty six"),
+        ),
+    ]
+
+    records: List[Dict[str, Any]] = []
+    all_passed = True
+    for name, prompt, expected_any in probes:
+        t0 = time.perf_counter()
+        status, text, usage = _send_completion_text_sync(
+            endpoint, model, prompt, max_tokens=48
+        )
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        lower = text.lower()
+        non_empty = bool(text.strip())
+        matched = any(tok in lower for tok in expected_any)
+        degenerate = _is_degenerate_repetition(text)
+        passed = (status == 200) and non_empty and matched and not degenerate
+        if not passed:
+            all_passed = False
+        rec = {
+            "probe": name,
+            "status": status,
+            "passed": passed,
+            "matched_expected": matched,
+            "degenerate_repetition": degenerate,
+            "elapsed_ms": elapsed_ms,
+            "prompt_tokens": int(usage.get("prompt_tokens", 0)),
+            "completion_tokens": int(usage.get("completion_tokens", 0)),
+            "output_preview": text.strip()[:200],
+        }
+        records.append(rec)
+        print(
+            f"[coherence] {name}: passed={passed} status={status} "
+            f"prompt_toks={rec['prompt_tokens']} ms={elapsed_ms:.1f} "
+            f"out={rec['output_preview']!r}",
+            flush=True,
+        )
+    return {"passed": all_passed, "probes": records}
 
 
 # ---------------------------------------------------------------------------
@@ -732,6 +887,8 @@ def summarize_scenario(
     prom_delta: Dict[str, float],
     ttft_slo_ms: float,
     tpot_slo_ms: float,
+    prefill_prom_delta: Optional[Dict[str, float]] = None,
+    decode_prom_delta: Optional[Dict[str, float]] = None,
 ) -> Dict[str, Any]:
     non_warm = [r for r in results if r.phase != "warm"]
     measured = non_warm if non_warm else list(results)
@@ -746,7 +903,7 @@ def summarize_scenario(
     total_in = sum(r.prompt_tokens for r in ok)
     total_out = sum(r.output_tokens for r in ok)
 
-    return {
+    summary: Dict[str, Any] = {
         "label": label,
         "scenario": scenario,
         "requests_total": len(measured),
@@ -766,26 +923,13 @@ def summarize_scenario(
         "tpot_ms": _dist([r.tpot_ms for r in ok]),
         "itl_ms": _dist(all_itls),
         "e2el_ms": _dist([r.e2el_ms for r in ok]),
-        "server_metrics": {
-            "hbm_prefix_hit_rate": round(prom_delta.get("hbm_prefix_hit_rate", 0.0), 4),
-            "external_prefix_hit_rate": round(prom_delta.get("external_prefix_hit_rate", 0.0), 4),
-            "hbm_prefix_hits_total": int(prom_delta.get("vllm:prefix_cache_hits_total", 0.0)),
-            "hbm_prefix_queries_total": int(prom_delta.get("vllm:prefix_cache_queries_total", 0.0)),
-            "external_prefix_hits_total": int(prom_delta.get("vllm:external_prefix_cache_hits_total", 0.0)),
-            "external_prefix_queries_total": int(prom_delta.get("vllm:external_prefix_cache_queries_total", 0.0)),
-            "kv_cache_usage_perc": round(
-                prom_delta.get("vllm:kv_cache_usage_perc", prom_delta.get("vllm:gpu_cache_usage_perc", 0.0)),
-                4,
-            ),
-            "preemptions": int(prom_delta.get("vllm:num_preemptions_total", 0.0)),
-            "offload_metrics": {
-                k: round(v, 4)
-                for k, v in sorted(prom_delta.items())
-                if k.startswith(("vllm:kv_offload_", "vllm:prompt_tokens_cached_by_source", "tpu_raiden_"))
-                and v > 0
-            },
-        },
+        "server_metrics": _summarize_server_metrics(prom_delta),
     }
+    if prefill_prom_delta is not None:
+        summary["prefill_metrics"] = _summarize_server_metrics(prefill_prom_delta)
+    if decode_prom_delta is not None:
+        summary["decode_metrics"] = _summarize_server_metrics(decode_prom_delta)
+    return summary
 
 
 def format_serving_comparison(summaries: Sequence[Dict[str, Any]]) -> str:
@@ -814,6 +958,20 @@ def format_serving_comparison(summaries: Sequence[Dict[str, Any]]) -> str:
         row("Output throughput (tok/s)", lambda r: f"{r['output_tok_per_s']:8.1f}")
         row("HBM prefix hit rate (/metrics)", lambda r: f"{r['server_metrics']['hbm_prefix_hit_rate']*100:6.2f}%")
         row("External prefix hit rate", lambda r: f"{r['server_metrics']['external_prefix_hit_rate']*100:6.2f}%")
+        if any("prefill_metrics" in r for r in runs):
+            row(
+                "Prefill offload hit rate",
+                lambda r: f"{r.get('prefill_metrics', {}).get('external_prefix_hit_rate', 0.0)*100:6.2f}%",
+            )
+            row(
+                "Prefill HBM hit rate",
+                lambda r: f"{r.get('prefill_metrics', {}).get('hbm_prefix_hit_rate', 0.0)*100:6.2f}%",
+            )
+        if any("decode_metrics" in r for r in runs):
+            row(
+                "Decode P2P/ext hit rate",
+                lambda r: f"{r.get('decode_metrics', {}).get('external_prefix_hit_rate', 0.0)*100:6.2f}%",
+            )
         row("KV cache usage / Preemptions", lambda r: f"{r['server_metrics']['kv_cache_usage_perc']*100:.1f}%/{r['server_metrics']['preemptions']}")
 
     return "\n".join(lines) + "\n"
@@ -859,6 +1017,7 @@ async def run_self_test_mock() -> None:
                     f"vllm:prefix_cache_hits_total {metrics_state['hits']}\n"
                     f"vllm:external_prefix_cache_queries_total {metrics_state['ext_queries']}\n"
                     f"vllm:external_prefix_cache_hits_total {metrics_state['ext_hits']}\n"
+                    f'vllm:prompt_tokens_cached_by_source_total{{source="host"}} {metrics_state["ext_hits"] * 16}\n'
                     f"vllm:kv_cache_usage_perc 0.42\n"
                     f"vllm:num_preemptions_total 0\n"
                 ).encode("utf-8")
@@ -871,6 +1030,28 @@ async def run_self_test_mock() -> None:
 
             payload = json.loads(body.decode("utf-8"))
             prompt = payload.get("prompt", "")
+            if not payload.get("stream", True):
+                low = prompt.lower()
+                if "france" in low:
+                    ans = " Paris."
+                elif "japan" in low:
+                    ans = " Tokyo."
+                elif "multiplied by 8" in low:
+                    ans = " 56"
+                else:
+                    ans = " ok"
+                resp_body = json.dumps(
+                    {
+                        "choices": [{"text": ans}],
+                        "usage": {"prompt_tokens": max(8, len(prompt.split())), "completion_tokens": 2},
+                    }
+                ).encode("utf-8")
+                writer.write(
+                    f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(resp_body)}\r\nConnection: close\r\n\r\n".encode()
+                    + resp_body
+                )
+                await writer.drain()
+                return
             prefix_key = prompt[:128]
             metrics_state["queries"] += 10
             metrics_state["ext_queries"] += 10
@@ -911,6 +1092,13 @@ async def run_self_test_mock() -> None:
     port = server.sockets[0].getsockname()[1]
     ep = f"127.0.0.1:{port}"
     try:
+        coh = await asyncio.to_thread(
+            run_coherence_check, endpoint=ep, model="mock-model", long_prefix_tokens=512
+        )
+        assert coh["passed"] is True and len(coh["probes"]) == 3, coh
+        assert _is_degenerate_repetition("hello " * 20) is True
+        assert _is_degenerate_repetition("The capital city of France is Paris.") is False
+
         reqs = gen_shared_prefix_offload(
             num_prefixes=3, prefix_tokens=1024, suffix_tokens=64, output_tokens=6,
             num_prompts=12, request_rate=20.0,
@@ -929,10 +1117,14 @@ async def run_self_test_mock() -> None:
             label="mock_mooncake", scenario="shared_prefix_offload",
             results=res, elapsed_s=dt, prom_delta=delta,
             ttft_slo_ms=500.0, tpot_slo_ms=50.0,
+            prefill_prom_delta=delta, decode_prom_delta=delta,
         )
         print(format_serving_comparison([summary]), flush=True)
         assert summary["requests_ok"] == 9 and summary["requests_failed"] == 0, summary
         assert summary["server_metrics"]["external_prefix_hit_rate"] > 0.5, summary
+        assert summary["prefill_metrics"]["offload_metrics"].get(
+            "vllm:prompt_tokens_cached_by_source_total[source=host]", 0
+        ) > 0, summary
         assert prof_meta.get("started") and prof_meta.get("stopped"), prof_meta
         assert [ev[0] for ev in profile_events] == ["/start_profile", "/stop_profile"], profile_events
         assert profile_events[0][1] >= 30, f"expected start_profile after 3 warm reqs: {profile_events}"
@@ -950,6 +1142,27 @@ def main() -> None:
         "--metrics-endpoints",
         default="",
         help="Comma-separated vLLM server host:port list for /metrics scraping",
+    )
+    p.add_argument(
+        "--prefill-metrics-endpoints",
+        default="",
+        help="Optional comma-separated Prefill vLLM endpoints for P-only offload metrics",
+    )
+    p.add_argument(
+        "--decode-metrics-endpoints",
+        default="",
+        help="Optional comma-separated Decode vLLM endpoints for D-only P2P metrics",
+    )
+    p.add_argument(
+        "--check-coherence",
+        action="store_true",
+        help="Run deterministic short + long-prefix factual coherence probes before benchmarking",
+    )
+    p.add_argument(
+        "--coherence-prefix-tokens",
+        type=int,
+        default=4096,
+        help="Approximate token length of the long-prefix coherence probe",
     )
     p.add_argument("--label", default="mooncake")
     p.add_argument("--model", default="Qwen/Qwen3-32B")
@@ -1006,9 +1219,34 @@ def main() -> None:
     metrics_eps = [x.strip() for x in args.metrics_endpoints.split(",") if x.strip()]
     if not metrics_eps:
         metrics_eps = [args.endpoint]
+    prefill_eps = [x.strip() for x in args.prefill_metrics_endpoints.split(",") if x.strip()]
+    decode_eps = [x.strip() for x in args.decode_metrics_endpoints.split(",") if x.strip()]
     profile_eps = [x.strip() for x in args.profile_endpoints.split(",") if x.strip()]
     profile_triggered = False
     xprof_records: List[Dict[str, Any]] = []
+    coherence_result: Optional[Dict[str, Any]] = None
+
+    if args.check_coherence:
+        coherence_result = run_coherence_check(
+            endpoint=args.endpoint,
+            model=args.model,
+            long_prefix_tokens=args.coherence_prefix_tokens,
+        )
+        if not coherence_result["passed"]:
+            os.makedirs(os.path.dirname(os.path.abspath(args.output_json)), exist_ok=True)
+            with open(args.output_json, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "label": args.label,
+                        "model": args.model,
+                        "endpoint": args.endpoint,
+                        "coherence": coherence_result,
+                        "summaries": [],
+                    },
+                    f,
+                    indent=2,
+                )
+            raise RuntimeError(f"Coherence probe failed: {coherence_result}")
 
     scenarios = [s.strip() for s in args.scenarios.split(",") if s.strip()]
     summaries: List[Dict[str, Any]] = []
@@ -1026,6 +1264,8 @@ def main() -> None:
                     seed=args.seed,
                 )
                 m0 = scrape_prometheus_metrics(metrics_eps)
+                p0 = scrape_prometheus_metrics(prefill_eps) if prefill_eps else None
+                d0 = scrape_prometheus_metrics(decode_eps) if decode_eps else None
                 prof_meta: Dict[str, Any] = {}
                 use_prof = profile_eps if (profile_eps and not profile_triggered) else ()
                 if use_prof:
@@ -1045,6 +1285,8 @@ def main() -> None:
                     )
                 )
                 m1 = scrape_prometheus_metrics(metrics_eps)
+                p1 = scrape_prometheus_metrics(prefill_eps) if prefill_eps else None
+                d1 = scrape_prometheus_metrics(decode_eps) if decode_eps else None
                 s_item = summarize_scenario(
                     label=args.label,
                     scenario=scen_name,
@@ -1053,6 +1295,8 @@ def main() -> None:
                     prom_delta=diff_prometheus_metrics(m0, m1),
                     ttft_slo_ms=args.ttft_slo_ms,
                     tpot_slo_ms=args.tpot_slo_ms,
+                    prefill_prom_delta=diff_prometheus_metrics(p0, p1) if (p0 is not None and p1 is not None) else None,
+                    decode_prom_delta=diff_prometheus_metrics(d0, d1) if (d0 is not None and d1 is not None) else None,
                 )
                 if use_prof:
                     prof_meta["scenario"] = scen_name
@@ -1096,6 +1340,8 @@ def main() -> None:
 
         print(f"[serve_bench] running {args.label} / {scen} ({len(reqs)} prompts)...", flush=True)
         m0 = scrape_prometheus_metrics(metrics_eps)
+        p0 = scrape_prometheus_metrics(prefill_eps) if prefill_eps else None
+        d0 = scrape_prometheus_metrics(decode_eps) if decode_eps else None
         prof_meta = {}
         use_prof = profile_eps if (profile_eps and not profile_triggered) else ()
         if use_prof:
@@ -1115,6 +1361,8 @@ def main() -> None:
             )
         )
         m1 = scrape_prometheus_metrics(metrics_eps)
+        p1 = scrape_prometheus_metrics(prefill_eps) if prefill_eps else None
+        d1 = scrape_prometheus_metrics(decode_eps) if decode_eps else None
         s_item = summarize_scenario(
             label=args.label,
             scenario=scen,
@@ -1123,6 +1371,8 @@ def main() -> None:
             prom_delta=diff_prometheus_metrics(m0, m1),
             ttft_slo_ms=args.ttft_slo_ms,
             tpot_slo_ms=args.tpot_slo_ms,
+            prefill_prom_delta=diff_prometheus_metrics(p0, p1) if (p0 is not None and p1 is not None) else None,
+            decode_prom_delta=diff_prometheus_metrics(d0, d1) if (d0 is not None and d1 is not None) else None,
         )
         if use_prof:
             prof_meta["scenario"] = scen
@@ -1139,6 +1389,8 @@ def main() -> None:
         "endpoint": args.endpoint,
         "summaries": summaries,
     }
+    if coherence_result is not None:
+        out_doc["coherence"] = coherence_result
     if xprof_records:
         out_doc["xprof"] = xprof_records
     with open(args.output_json, "w", encoding="utf-8") as f:

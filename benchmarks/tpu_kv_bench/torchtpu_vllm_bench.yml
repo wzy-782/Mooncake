@@ -13,14 +13,28 @@
 #   MODE=disagg_1p1d: Initiator = Prefill (`kv_producer`) + toy_proxy_server.py
 #     + serve_bench.py; Peer(s) = Decode (`kv_consumer`)
 #     (BACKEND = mooncake | raiden; `tpu_sync` aliases `raiden`).
+#   MODE=xpyd_multi: xPyD disaggregated Prefill/Decode + KV offloading using
+#     `TPUMultiConnector` across `NUM_PREFILL + NUM_DECODE` pods
+#     (`PEERS = NUM_PREFILL + NUM_DECODE - 1`; Initiator = Prefill-0 + control
+#     plane + toy_proxy_server.py + serve_bench.py; Peers 0..(NUM_PREFILL-2) =
+#     Prefill-1..(N-1); remaining Peers = Decode-0..(M-1)).
+#     BACKENDS:
+#       - mooncake: TPUMultiConnector([TPUMooncakeConnector, TPUMooncakeOffloadingConnector])
+#         + 1 shared cluster-wide mooncake_master pooling host DRAM across all 2N pods.
+#       - raiden_local (alias tpu_sync_local): TPUMultiConnector([TPURaidenConnector,
+#         TPURaidenOffloadingConnector]) with per-pod local DRAM only (no global registry).
+#       - raiden_global (alias tpu_sync_global): TPUMultiConnector([TPURaidenConnector,
+#         TPURaidenOffloadingConnector]) + 1 cluster-wide global_registry_server.
 #
 # Key variables:
-#   IMAGE, MODE, BACKEND, PEERS, MODEL, TP_SIZE, MAX_MODEL_LEN, GPU_MEM_UTIL,
-#   KV_CACHE_DTYPE, BLOCK_SIZE, HOST_CACHE_GB, LOCAL_BUFFER_MB, TENT_PROTOCOL,
-#   TENT_CONNECTIONS, TRANSFER_THREADS, UNIFIED_BLOCK_POOL, ATTENTION_BACKEND,
-#   NUM_GPU_BLOCKS_OVERRIDE, MAX_NUM_SEQS, ROUTER_POLICY, RAIDEN_ADMISSION_FLAG,
-#   ENABLE_XPROF, XPROF_START_DELAY_S, XPROF_DURATION_S, SCENARIOS, QPS,
-#   HF_TOKEN, VLLM_EXTRA_ARGS, BENCH_ARGS, CPU, MEMORY.
+#   IMAGE, MODE, BACKEND, PEERS, NUM_PREFILL, NUM_DECODE, MODEL, TP_SIZE,
+#   MAX_MODEL_LEN, GPU_MEM_UTIL, KV_CACHE_DTYPE, BLOCK_SIZE, HOST_CACHE_GB,
+#   LOCAL_BUFFER_MB, TENT_PROTOCOL, TENT_CONNECTIONS, TRANSFER_THREADS,
+#   UNIFIED_BLOCK_POOL, ATTENTION_BACKEND, NUM_GPU_BLOCKS_OVERRIDE, MAX_NUM_SEQS,
+#   MAX_NUM_BATCHED_TOKENS, COMPILE_SIZES, USE_MOE_SPARSE_CORE, KV_POOL_GROUP,
+#   ROUTER_POLICY, DECODE_ROUTING, RAIDEN_ADMISSION_FLAG, CHECK_COHERENCE,
+#   COHERENCE_PREFIX_TOKENS, ENABLE_XPROF, XPROF_START_DELAY_S, XPROF_DURATION_S,
+#   SCENARIOS, QPS, HF_TOKEN, VLLM_EXTRA_ARGS, BENCH_ARGS, CPU, MEMORY.
 apiVersion: jobset.x-k8s.io/v1alpha2
 kind: JobSet
 metadata:
@@ -112,14 +126,20 @@ spec:
 
                 MODE="{{ .MODE | default "offload_cluster" }}"
                 BACKEND="{{ .BACKEND | default "mooncake" }}"
-                [ "$BACKEND" = "tpu_sync" ] && BACKEND="raiden"
-                MODEL="{{ .MODEL | default "Qwen/Qwen3-32B" }}"
+                case "$BACKEND" in
+                  tpu_sync) BACKEND="raiden" ;;
+                  tpu_sync_local) BACKEND="raiden_local" ;;
+                  tpu_sync_global) BACKEND="raiden_global" ;;
+                esac
+                NUM_PREFILL="{{ .NUM_PREFILL | default "1" }}"
+                NUM_DECODE="{{ .NUM_DECODE | default "1" }}"
+                MODEL="{{ .MODEL | default "" }}"
                 TP_SIZE="{{ .TP_SIZE | default "8" }}"
-                MAX_MODEL_LEN="{{ .MAX_MODEL_LEN | default "16384" }}"
-                GPU_MEM_UTIL="{{ .GPU_MEM_UTIL | default "0.70" }}"
+                MAX_MODEL_LEN="{{ .MAX_MODEL_LEN | default "" }}"
+                GPU_MEM_UTIL="{{ .GPU_MEM_UTIL | default "" }}"
                 KV_CACHE_DTYPE="{{ .KV_CACHE_DTYPE | default "fp8" }}"
-                BLOCK_SIZE="{{ .BLOCK_SIZE | default "128" }}"
-                HOST_CACHE_GB="{{ .HOST_CACHE_GB | default "32" }}"
+                BLOCK_SIZE="{{ .BLOCK_SIZE | default "" }}"
+                HOST_CACHE_GB="{{ .HOST_CACHE_GB | default "" }}"
                 LOCAL_BUFFER_MB="{{ .LOCAL_BUFFER_MB | default "512" }}"
                 TENT_PROTOCOL="{{ .TENT_PROTOCOL | default "hp_tcp" }}"
                 TENT_CONNECTIONS="{{ .TENT_CONNECTIONS | default "8" }}"
@@ -128,10 +148,31 @@ spec:
                 ATTENTION_BACKEND="{{ .ATTENTION_BACKEND | default "" }}"
                 NUM_GPU_BLOCKS_OVERRIDE="{{ .NUM_GPU_BLOCKS_OVERRIDE | default "" }}"
                 MAX_NUM_SEQS="{{ .MAX_NUM_SEQS | default "" }}"
+                MAX_NUM_BATCHED_TOKENS="{{ .MAX_NUM_BATCHED_TOKENS | default "16384" }}"
+                COMPILE_SIZES="{{ .COMPILE_SIZES | default "16384" }}"
+                USE_MOE_SPARSE_CORE_CFG="{{ .USE_MOE_SPARSE_CORE | default "0" }}"
+                KV_POOL_GROUP="{{ .KV_POOL_GROUP | default "xpyd-qwen35-pool" }}"
                 RAIDEN_ADMISSION_FLAG="{{ .RAIDEN_ADMISSION_FLAG | default "TPU_RAIDEN_QWEN35_ADMISSION" }}"
                 ENABLE_XPROF="{{ .ENABLE_XPROF | default "0" }}"
                 VLLM_EXTRA_ARGS="{{ .VLLM_EXTRA_ARGS | default "" }}"
                 NODE_ID=$(( ${PEER_INDEX:-0} + 1 ))
+
+                if [ "$MODE" = "xpyd_multi" ]; then
+                  [ -z "$MODEL" ] && MODEL="Qwen/Qwen3.5-35B-A3B-FP8"
+                  [ -z "$MAX_MODEL_LEN" ] && MAX_MODEL_LEN="12288"
+                  [ -z "$GPU_MEM_UTIL" ] && GPU_MEM_UTIL="0.85"
+                  [ -z "$BLOCK_SIZE" ] && BLOCK_SIZE="1024"
+                  [ -z "$HOST_CACHE_GB" ] && HOST_CACHE_GB="12"
+                  [ -z "$ATTENTION_BACKEND" ] && ATTENTION_BACKEND="CUSTOM"
+                  [ -z "$NUM_GPU_BLOCKS_OVERRIDE" ] && NUM_GPU_BLOCKS_OVERRIDE="128"
+                  [ -z "$MAX_NUM_SEQS" ] && MAX_NUM_SEQS="16"
+                else
+                  [ -z "$MODEL" ] && MODEL="Qwen/Qwen3-32B"
+                  [ -z "$MAX_MODEL_LEN" ] && MAX_MODEL_LEN="16384"
+                  [ -z "$GPU_MEM_UTIL" ] && GPU_MEM_UTIL="0.70"
+                  [ -z "$BLOCK_SIZE" ] && BLOCK_SIZE="128"
+                  [ -z "$HOST_CACHE_GB" ] && HOST_CACHE_GB="32"
+                fi
 
                 export TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL="$UNIFIED_BLOCK_POOL"
                 XPROF_LOCAL_DIR=""
@@ -151,6 +192,7 @@ spec:
                 from tpu_sync.solutions.mooncake.torch import mooncake_provider
                 from vllm_torchtpu.offload.mooncake_connector import TPUMooncakeOffloadingConnector
                 from vllm_torchtpu.distributed.kv_transfer.mooncake_connector import TPUMooncakeConnector
+                from vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector import TPUMultiConnector
                 for label, mod in (('vllm_torchtpu', vllm_torchtpu), ('mooncake', mooncake), ('mooncake_provider', mooncake_provider)):
                     assert mod.__file__ and mod.__file__.startswith('/opt/mooncake-torchtpu/'), f'{label} loaded from {mod.__file__}'
                 print('[peer] overlay verified:', vllm_torchtpu.__file__, mooncake.__file__, mooncake_provider.__file__)
@@ -255,17 +297,115 @@ spec:
                     *)
                       echo "Unknown BACKEND=$BACKEND for disagg_1p1d" >&2; exit 1 ;;
                   esac
+                elif [ "$MODE" = "xpyd_multi" ]; then
+                  EXTRA_PREFILLS=$(( NUM_PREFILL - 1 ))
+                  if [ "${PEER_INDEX:-0}" -lt "$EXTRA_PREFILLS" ]; then
+                    POD_ROLE="prefill"
+                    ROLE_IDX=$(( ${PEER_INDEX:-0} + 1 ))
+                    PORT=8400
+                    KV_ROLE="kv_producer"
+                    OFFLOAD_CTRL_PORT=27800
+                    RAIDEN_CTRL_BASE=27000
+                    RAIDEN_DISPATCH_BASE=27100
+                    RAIDEN_KV_PORT=9100
+                  else
+                    POD_ROLE="decode"
+                    ROLE_IDX=$(( ${PEER_INDEX:-0} - EXTRA_PREFILLS ))
+                    PORT=9400
+                    KV_ROLE="kv_consumer"
+                    OFFLOAD_CTRL_PORT=28800
+                    RAIDEN_CTRL_BASE=28000
+                    RAIDEN_DISPATCH_BASE=28100
+                    RAIDEN_KV_PORT=9200
+                  fi
+                  export VLLM_KV_CACHE_LAYOUT="${VLLM_KV_CACHE_LAYOUT:-HND}"
+                  export USE_MOE_SPARSE_CORE="$USE_MOE_SPARSE_CORE_CFG"
+                  export TPU_RAGGED_GATHER_REDUCE_IMPL="${TPU_RAGGED_GATHER_REDUCE_IMPL:-fallback}"
+                  export TPU_RAGGED_GATHER_IMPL="${TPU_RAGGED_GATHER_IMPL:-fallback}"
+                  export VLLM_XLA_CHECK_RECOMPILATION=0
+                  export LIBTPU_INIT_ARGS="${LIBTPU_INIT_ARGS:-} --xla_tpu_scoped_vmem_limit_kib=65536"
+                  COMP_CFG=$(printf '{"backend":"vllm_torchtpu.compilation.tpu_compiler.TpuCompilerAdaptor","compile_sizes":[%s],"inductor_compile_config":{"enable_auto_functionalized_v2":false,"size_asserts":false,"alignment_asserts":false,"scalar_asserts":false}}' "$COMPILE_SIZES")
+                  COMMON_ARGS+=(
+                    --port "$PORT"
+                    --trust-remote-code
+                    --enable-expert-parallel
+                    --disable-custom-all-reduce
+                    --language-model-only
+                    --no-disable-hybrid-kv-cache-manager
+                    --mamba-cache-mode align
+                    --prefix-cache-retention-interval 0
+                    --enable-prefix-caching
+                    --no-async-scheduling
+                    --enable-prompt-tokens-details
+                    --no-enable-log-requests
+                    --max-num-batched-tokens "$MAX_NUM_BATCHED_TOKENS"
+                    --compilation-config "$COMP_CFG"
+                  )
+                  case "$BACKEND" in
+                    mooncake)
+                      wait_tcp "$INIT_IP" 50051
+                      wait_tcp "$INIT_IP" 8080
+                      PER_RANK_SEG_BYTES=$(( HOST_CACHE_GB * 1073741824 / TP_SIZE ))
+                      if [ "$KV_ROLE" = "kv_producer" ]; then
+                        P2P_EXTRA=$(printf '{"protocol":"%s","ctrl_port":27600,"tent_connections":%s,"transfer_threads":%s,"local_hostname":"%s"}' \
+                          "$TENT_PROTOCOL" "$TENT_CONNECTIONS" "$TRANSFER_THREADS" "$MY_IP")
+                      else
+                        P2P_EXTRA=$(printf '{"protocol":"%s","tent_connections":%s,"transfer_threads":%s,"local_hostname":"%s"}' \
+                          "$TENT_PROTOCOL" "$TENT_CONNECTIONS" "$TRANSFER_THREADS" "$MY_IP")
+                      fi
+                      KV_CFG=$(printf '{"kv_connector":"TPUMultiConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector","kv_role":"%s","kv_connector_extra_config":{"connectors":[{"kv_connector":"TPUMooncakeConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.mooncake_connector","kv_role":"%s","kv_connector_extra_config":%s},{"kv_connector":"TPUMooncakeOffloadingConnector","kv_connector_module_path":"vllm_torchtpu.offload.mooncake_connector","kv_role":"kv_both","kv_connector_extra_config":{"master_server_address":"%s:50051","metadata_server":"http://%s:8080/metadata","protocol":"%s","global_segment_size":%d,"local_buffer_size":"%sMB","tent_connections":%s,"transfer_threads":%s,"local_hostname":"%s"}}]}}' \
+                        "$KV_ROLE" "$KV_ROLE" "$P2P_EXTRA" "$INIT_IP" "$INIT_IP" "$TENT_PROTOCOL" "$PER_RANK_SEG_BYTES" "$LOCAL_BUFFER_MB" "$TENT_CONNECTIONS" "$TRANSFER_THREADS" "$MY_IP")
+                      KV_ARGS=(--kv-transfer-config "$KV_CFG")
+                      ;;
+                    raiden_local|raiden_global)
+                      export RAIDEN_DISABLE_SINGLETON_WORKER=1
+                      export TPU_USE_RAIDEN_KV_CACHE_MANAGER=1
+                      export "${RAIDEN_ADMISSION_FLAG}=1"
+                      export TPU_RAIDEN_RESHARD_IMPL="${TPU_RAIDEN_RESHARD_IMPL:-store}"
+                      export TPU_RAIDEN_ADVERTISE_HOST="$MY_IP"
+                      export TPU_RAIDEN_JOB_NAME="$POD_ROLE"
+                      export TPU_RAIDEN_ENGINE_ID="${POD_ROLE}-engine-${ROLE_IDX}"
+                      export TPU_RAIDEN_TRANSFER_PARALLELISM="${TPU_RAIDEN_TRANSFER_PARALLELISM:-$TP_SIZE}"
+                      export TPU_RAIDEN_DST_SHARDS="${TPU_RAIDEN_DST_SHARDS:-$TP_SIZE}"
+                      export TPU_RAIDEN_RESHARD_PORT_BASE="$RAIDEN_CTRL_BASE"
+                      export TPU_RAIDEN_STORE_DISPATCH_PORT_BASE="$RAIDEN_DISPATCH_BASE"
+                      export TPU_KV_TRANSFER_PORT="$RAIDEN_KV_PORT"
+                      export TPU_ENABLE_D2H_TRANSFER=1 TPU_HMA_D2H_COPY_IMPL=device_put
+                      export TPU_HMA_MIN_DONE_RECVING_BATCH=1 TPU_HMA_MAX_DONE_RECVING_BATCH=1
+                      export TPU_HMA_MAX_INFLIGHT_D2H_SENDS=1 TPU_HMA_MAX_INFLIGHT_PULLS=8
+                      export TPU_MAX_HOST_KV_BUFFER_SIZE=64 TPU_P2P_WAIT_PULL_TIMEOUT=600
+                      CPU_BYTES=$(( HOST_CACHE_GB * 1073741824 ))
+                      if [ "$BACKEND" = "raiden_global" ]; then
+                        wait_tcp "$INIT_IP" 50051
+                        OFFLOAD_EXTRA=$(printf '{"cpu_bytes_to_use":%d,"raiden_controller_port":%d,"raiden_job_name":"offload-%s-%s","global_registry_address":"%s:50051","store_server_ip":"%s","kv_pool_group":"%s"}' \
+                          "$CPU_BYTES" "$OFFLOAD_CTRL_PORT" "$POD_ROLE" "$ROLE_IDX" "$INIT_IP" "$MY_IP" "$KV_POOL_GROUP")
+                      else
+                        OFFLOAD_EXTRA=$(printf '{"cpu_bytes_to_use":%d,"raiden_controller_port":%d,"raiden_job_name":"offload-%s-%s"}' \
+                          "$CPU_BYTES" "$OFFLOAD_CTRL_PORT" "$POD_ROLE" "$ROLE_IDX")
+                      fi
+                      KV_CFG=$(printf '{"kv_connector":"TPUMultiConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector","kv_role":"%s","kv_connector_extra_config":{"connectors":[{"kv_connector":"TPURaidenConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_connector","kv_role":"%s","kv_port":14579},{"kv_connector":"TPURaidenOffloadingConnector","kv_connector_module_path":"vllm_torchtpu.offload.raiden_connector","kv_role":"kv_both","kv_connector_extra_config":%s}]}}' \
+                        "$KV_ROLE" "$KV_ROLE" "$OFFLOAD_EXTRA")
+                      KV_ARGS=(--kv-transfer-config "$KV_CFG")
+                      ;;
+                    *)
+                      echo "Unknown BACKEND=$BACKEND for xpyd_multi (expected mooncake, raiden_local, or raiden_global)" >&2; exit 1 ;;
+                  esac
                 else
                   echo "Unknown MODE=$MODE" >&2; exit 1
                 fi
 
                 PEER_OUT="${CDK_OUTPUT_DIR:-/tmp/torchtpu_vllm_bench}/peer"
                 mkdir -p "$PEER_OUT"
-                PEER_LOG="$PEER_OUT/vllm_peer_${PEER_INDEX:-0}.log"
-                LOCAL_PEER_LOG="/tmp/vllm_peer_${PEER_INDEX:-0}.log"
+                if [ "$MODE" = "xpyd_multi" ]; then
+                  PEER_LOG="$PEER_OUT/vllm_${POD_ROLE}_${ROLE_IDX}.log"
+                  LOCAL_PEER_LOG="/tmp/vllm_${POD_ROLE}_${ROLE_IDX}.log"
+                else
+                  PEER_LOG="$PEER_OUT/vllm_peer_${PEER_INDEX:-0}.log"
+                  LOCAL_PEER_LOG="/tmp/vllm_peer_${PEER_INDEX:-0}.log"
+                fi
                 PEER_XPROF_OUT="${CDK_OUTPUT_DIR:-/tmp/torchtpu_vllm_bench}/xprof_peer_${PEER_INDEX:-0}"
                 : >"$LOCAL_PEER_LOG"
-                echo "[peer $NODE_ID] starting vllm serve mode=$MODE backend=$BACKEND port=$PORT ip=$MY_IP init=$INIT_IP log=$PEER_LOG xprof=$ENABLE_XPROF"
+                echo "[peer $NODE_ID] starting vllm serve mode=$MODE backend=$BACKEND role=${POD_ROLE:-peer}-${ROLE_IDX:-${PEER_INDEX:-0}} port=$PORT ip=$MY_IP init=$INIT_IP log=$PEER_LOG xprof=$ENABLE_XPROF"
                 sync_peer_xprof() {
                   local force="${1:-0}"
                   [ "$ENABLE_XPROF" = "1" ] && [ -n "$XPROF_LOCAL_DIR" ] && [ -d "$XPROF_LOCAL_DIR" ] || return 0
@@ -426,15 +566,21 @@ spec:
 
                 MODE="{{ .MODE | default "offload_cluster" }}"
                 BACKEND="{{ .BACKEND | default "mooncake" }}"
-                [ "$BACKEND" = "tpu_sync" ] && BACKEND="raiden"
+                case "$BACKEND" in
+                  tpu_sync) BACKEND="raiden" ;;
+                  tpu_sync_local) BACKEND="raiden_local" ;;
+                  tpu_sync_global) BACKEND="raiden_global" ;;
+                esac
                 PEERS="{{ .PEERS | default "1" }}"
-                MODEL="{{ .MODEL | default "Qwen/Qwen3-32B" }}"
+                NUM_PREFILL="{{ .NUM_PREFILL | default "1" }}"
+                NUM_DECODE="{{ .NUM_DECODE | default "1" }}"
+                MODEL="{{ .MODEL | default "" }}"
                 TP_SIZE="{{ .TP_SIZE | default "8" }}"
-                MAX_MODEL_LEN="{{ .MAX_MODEL_LEN | default "16384" }}"
-                GPU_MEM_UTIL="{{ .GPU_MEM_UTIL | default "0.70" }}"
+                MAX_MODEL_LEN="{{ .MAX_MODEL_LEN | default "" }}"
+                GPU_MEM_UTIL="{{ .GPU_MEM_UTIL | default "" }}"
                 KV_CACHE_DTYPE="{{ .KV_CACHE_DTYPE | default "fp8" }}"
-                BLOCK_SIZE="{{ .BLOCK_SIZE | default "128" }}"
-                HOST_CACHE_GB="{{ .HOST_CACHE_GB | default "32" }}"
+                BLOCK_SIZE="{{ .BLOCK_SIZE | default "" }}"
+                HOST_CACHE_GB="{{ .HOST_CACHE_GB | default "" }}"
                 LOCAL_BUFFER_MB="{{ .LOCAL_BUFFER_MB | default "512" }}"
                 TENT_PROTOCOL="{{ .TENT_PROTOCOL | default "hp_tcp" }}"
                 TENT_CONNECTIONS="{{ .TENT_CONNECTIONS | default "8" }}"
@@ -443,15 +589,48 @@ spec:
                 ATTENTION_BACKEND="{{ .ATTENTION_BACKEND | default "" }}"
                 NUM_GPU_BLOCKS_OVERRIDE="{{ .NUM_GPU_BLOCKS_OVERRIDE | default "" }}"
                 MAX_NUM_SEQS="{{ .MAX_NUM_SEQS | default "" }}"
+                MAX_NUM_BATCHED_TOKENS="{{ .MAX_NUM_BATCHED_TOKENS | default "16384" }}"
+                COMPILE_SIZES="{{ .COMPILE_SIZES | default "16384" }}"
+                USE_MOE_SPARSE_CORE_CFG="{{ .USE_MOE_SPARSE_CORE | default "0" }}"
+                KV_POOL_GROUP="{{ .KV_POOL_GROUP | default "xpyd-qwen35-pool" }}"
                 ROUTER_POLICY="{{ .ROUTER_POLICY | default "round_robin" }}"
+                DECODE_ROUTING="{{ .DECODE_ROUTING | default "round_robin" }}"
                 RAIDEN_ADMISSION_FLAG="{{ .RAIDEN_ADMISSION_FLAG | default "TPU_RAIDEN_QWEN35_ADMISSION" }}"
+                CHECK_COHERENCE="{{ .CHECK_COHERENCE | default "" }}"
+                COHERENCE_PREFIX_TOKENS="{{ .COHERENCE_PREFIX_TOKENS | default "4096" }}"
                 ENABLE_XPROF="{{ .ENABLE_XPROF | default "0" }}"
                 XPROF_START_DELAY_S="{{ .XPROF_START_DELAY_S | default "4.0" }}"
                 XPROF_DURATION_S="{{ .XPROF_DURATION_S | default "4.0" }}"
                 SCENARIOS="{{ .SCENARIOS | default "" }}"
-                QPS="{{ .QPS | default "2.0" }}"
+                QPS="{{ .QPS | default "" }}"
                 VLLM_EXTRA_ARGS="{{ .VLLM_EXTRA_ARGS | default "" }}"
                 BENCH_ARGS="{{ .BENCH_ARGS | default "" }}"
+
+                if [ "$MODE" = "xpyd_multi" ]; then
+                  EXPECTED_PEERS=$(( NUM_PREFILL + NUM_DECODE - 1 ))
+                  if [ "$PEERS" -ne "$EXPECTED_PEERS" ]; then
+                    echo "[initiator] ERROR: MODE=xpyd_multi requires PEERS=NUM_PREFILL+NUM_DECODE-1 ($EXPECTED_PEERS), got PEERS=$PEERS (NUM_PREFILL=$NUM_PREFILL, NUM_DECODE=$NUM_DECODE)" >&2
+                    exit 1
+                  fi
+                  [ -z "$MODEL" ] && MODEL="Qwen/Qwen3.5-35B-A3B-FP8"
+                  [ -z "$MAX_MODEL_LEN" ] && MAX_MODEL_LEN="12288"
+                  [ -z "$GPU_MEM_UTIL" ] && GPU_MEM_UTIL="0.85"
+                  [ -z "$BLOCK_SIZE" ] && BLOCK_SIZE="1024"
+                  [ -z "$HOST_CACHE_GB" ] && HOST_CACHE_GB="12"
+                  [ -z "$ATTENTION_BACKEND" ] && ATTENTION_BACKEND="CUSTOM"
+                  [ -z "$NUM_GPU_BLOCKS_OVERRIDE" ] && NUM_GPU_BLOCKS_OVERRIDE="128"
+                  [ -z "$MAX_NUM_SEQS" ] && MAX_NUM_SEQS="16"
+                  [ -z "$CHECK_COHERENCE" ] && CHECK_COHERENCE="1"
+                  [ -z "$QPS" ] && QPS=$(python3 -c "print(f'{1.5 * int($NUM_PREFILL):.2f}')")
+                else
+                  [ -z "$MODEL" ] && MODEL="Qwen/Qwen3-32B"
+                  [ -z "$MAX_MODEL_LEN" ] && MAX_MODEL_LEN="16384"
+                  [ -z "$GPU_MEM_UTIL" ] && GPU_MEM_UTIL="0.70"
+                  [ -z "$BLOCK_SIZE" ] && BLOCK_SIZE="128"
+                  [ -z "$HOST_CACHE_GB" ] && HOST_CACHE_GB="32"
+                  [ -z "$CHECK_COHERENCE" ] && CHECK_COHERENCE="0"
+                  [ -z "$QPS" ] && QPS="2.0"
+                fi
 
                 export TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL="$UNIFIED_BLOCK_POOL"
                 XPROF_LOCAL_DIR=""
@@ -469,6 +648,7 @@ spec:
                 from tpu_sync.solutions.mooncake.torch import mooncake_provider
                 from vllm_torchtpu.offload.mooncake_connector import TPUMooncakeOffloadingConnector
                 from vllm_torchtpu.distributed.kv_transfer.mooncake_connector import TPUMooncakeConnector
+                from vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector import TPUMultiConnector
                 for label, mod in (('vllm_torchtpu', vllm_torchtpu), ('mooncake', mooncake), ('mooncake_provider', mooncake_provider)):
                     assert mod.__file__ and mod.__file__.startswith('/opt/mooncake-torchtpu/'), f'{label} loaded from {mod.__file__}'
                 print('[initiator] overlay verified:', vllm_torchtpu.__file__, mooncake.__file__, mooncake_provider.__file__)
@@ -543,8 +723,8 @@ spec:
                 PY
                 }
 
-                # 1. Start distributed control plane for offload_cluster backends.
-                if [ "$MODE" = "offload_cluster" ] && [ "$BACKEND" = "mooncake" ]; then
+                # 1. Start distributed control plane for offload_cluster and xpyd_multi backends.
+                if { [ "$MODE" = "offload_cluster" ] || [ "$MODE" = "xpyd_multi" ]; } && [ "$BACKEND" = "mooncake" ]; then
                   "$B/bin/mooncake_master" \
                     --rpc_port=50051 \
                     --enable_http_metadata_server=true \
@@ -556,7 +736,8 @@ spec:
                   BG_PIDS+=($!)
                   wait_tcp 127.0.0.1 50051
                   wait_tcp 127.0.0.1 8080
-                elif [ "$MODE" = "offload_cluster" ] && [ "$BACKEND" = "raiden" ]; then
+                elif { [ "$MODE" = "offload_cluster" ] && [ "$BACKEND" = "raiden" ]; } \
+                  || { [ "$MODE" = "xpyd_multi" ] && [ "$BACKEND" = "raiden_global" ]; }; then
                   "$B/bin/global_registry_server" --port=50051 \
                     >"$OUT/global_registry.log" 2>&1 &
                   BG_PIDS+=($!)
@@ -630,6 +811,69 @@ spec:
                       ;;
                     *) echo "Unknown BACKEND=$BACKEND for disagg_1p1d" >&2; exit 1 ;;
                   esac
+                elif [ "$MODE" = "xpyd_multi" ]; then
+                  export VLLM_KV_CACHE_LAYOUT="${VLLM_KV_CACHE_LAYOUT:-HND}"
+                  export USE_MOE_SPARSE_CORE="$USE_MOE_SPARSE_CORE_CFG"
+                  export TPU_RAGGED_GATHER_REDUCE_IMPL="${TPU_RAGGED_GATHER_REDUCE_IMPL:-fallback}"
+                  export TPU_RAGGED_GATHER_IMPL="${TPU_RAGGED_GATHER_IMPL:-fallback}"
+                  export VLLM_XLA_CHECK_RECOMPILATION=0
+                  export LIBTPU_INIT_ARGS="${LIBTPU_INIT_ARGS:-} --xla_tpu_scoped_vmem_limit_kib=65536"
+                  COMP_CFG=$(printf '{"backend":"vllm_torchtpu.compilation.tpu_compiler.TpuCompilerAdaptor","compile_sizes":[%s],"inductor_compile_config":{"enable_auto_functionalized_v2":false,"size_asserts":false,"alignment_asserts":false,"scalar_asserts":false}}' "$COMPILE_SIZES")
+                  COMMON_ARGS+=(
+                    --trust-remote-code
+                    --enable-expert-parallel
+                    --disable-custom-all-reduce
+                    --language-model-only
+                    --no-disable-hybrid-kv-cache-manager
+                    --mamba-cache-mode align
+                    --prefix-cache-retention-interval 0
+                    --enable-prefix-caching
+                    --no-async-scheduling
+                    --enable-prompt-tokens-details
+                    --no-enable-log-requests
+                    --max-num-batched-tokens "$MAX_NUM_BATCHED_TOKENS"
+                    --compilation-config "$COMP_CFG"
+                  )
+                  case "$BACKEND" in
+                    mooncake)
+                      PER_RANK_SEG_BYTES=$(( HOST_CACHE_GB * 1073741824 / TP_SIZE ))
+                      P2P_EXTRA=$(printf '{"protocol":"%s","ctrl_port":27600,"tent_connections":%s,"transfer_threads":%s,"local_hostname":"%s"}' \
+                        "$TENT_PROTOCOL" "$TENT_CONNECTIONS" "$TRANSFER_THREADS" "$MY_IP")
+                      KV_CFG=$(printf '{"kv_connector":"TPUMultiConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"TPUMooncakeConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.mooncake_connector","kv_role":"kv_producer","kv_connector_extra_config":%s},{"kv_connector":"TPUMooncakeOffloadingConnector","kv_connector_module_path":"vllm_torchtpu.offload.mooncake_connector","kv_role":"kv_both","kv_connector_extra_config":{"master_server_address":"%s:50051","metadata_server":"http://%s:8080/metadata","protocol":"%s","global_segment_size":%d,"local_buffer_size":"%sMB","tent_connections":%s,"transfer_threads":%s,"local_hostname":"%s"}}]}}' \
+                        "$P2P_EXTRA" "$MY_IP" "$MY_IP" "$TENT_PROTOCOL" "$PER_RANK_SEG_BYTES" "$LOCAL_BUFFER_MB" "$TENT_CONNECTIONS" "$TRANSFER_THREADS" "$MY_IP")
+                      KV_ARGS=(--kv-transfer-config "$KV_CFG")
+                      ;;
+                    raiden_local|raiden_global)
+                      export RAIDEN_DISABLE_SINGLETON_WORKER=1
+                      export TPU_USE_RAIDEN_KV_CACHE_MANAGER=1
+                      export "${RAIDEN_ADMISSION_FLAG}=1"
+                      export TPU_RAIDEN_RESHARD_IMPL="${TPU_RAIDEN_RESHARD_IMPL:-store}"
+                      export TPU_RAIDEN_ADVERTISE_HOST="$MY_IP"
+                      export TPU_RAIDEN_JOB_NAME="prefill"
+                      export TPU_RAIDEN_ENGINE_ID="prefill-engine-0"
+                      export TPU_RAIDEN_TRANSFER_PARALLELISM="${TPU_RAIDEN_TRANSFER_PARALLELISM:-$TP_SIZE}"
+                      export TPU_RAIDEN_DST_SHARDS="${TPU_RAIDEN_DST_SHARDS:-$TP_SIZE}"
+                      export TPU_RAIDEN_RESHARD_PORT_BASE="${TPU_RAIDEN_RESHARD_PORT_BASE:-27000}"
+                      export TPU_RAIDEN_STORE_DISPATCH_PORT_BASE="${TPU_RAIDEN_STORE_DISPATCH_PORT_BASE:-27100}"
+                      export TPU_KV_TRANSFER_PORT="${TPU_KV_TRANSFER_PORT:-9100}"
+                      export TPU_ENABLE_D2H_TRANSFER=1 TPU_HMA_D2H_COPY_IMPL=device_put
+                      export TPU_HMA_MIN_DONE_RECVING_BATCH=1 TPU_HMA_MAX_DONE_RECVING_BATCH=1
+                      export TPU_HMA_MAX_INFLIGHT_D2H_SENDS=1 TPU_HMA_MAX_INFLIGHT_PULLS=8
+                      export TPU_MAX_HOST_KV_BUFFER_SIZE=64 TPU_P2P_WAIT_PULL_TIMEOUT=600
+                      CPU_BYTES=$(( HOST_CACHE_GB * 1073741824 ))
+                      if [ "$BACKEND" = "raiden_global" ]; then
+                        OFFLOAD_EXTRA=$(printf '{"cpu_bytes_to_use":%d,"raiden_controller_port":27800,"raiden_job_name":"offload-prefill-0","global_registry_address":"%s:50051","store_server_ip":"%s","kv_pool_group":"%s"}' \
+                          "$CPU_BYTES" "$MY_IP" "$MY_IP" "$KV_POOL_GROUP")
+                      else
+                        OFFLOAD_EXTRA=$(printf '{"cpu_bytes_to_use":%d,"raiden_controller_port":27800,"raiden_job_name":"offload-prefill-0"}' \
+                          "$CPU_BYTES")
+                      fi
+                      KV_CFG=$(printf '{"kv_connector":"TPUMultiConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"TPURaidenConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_connector","kv_role":"kv_producer","kv_port":14579},{"kv_connector":"TPURaidenOffloadingConnector","kv_connector_module_path":"vllm_torchtpu.offload.raiden_connector","kv_role":"kv_both","kv_connector_extra_config":%s}]}}' \
+                        "$OFFLOAD_EXTRA")
+                      KV_ARGS=(--kv-transfer-config "$KV_CFG")
+                      ;;
+                    *) echo "Unknown BACKEND=$BACKEND for xpyd_multi (expected mooncake, raiden_local, or raiden_global)" >&2; exit 1 ;;
+                  esac
                 else
                   echo "Unknown MODE=$MODE" >&2; exit 1
                 fi
@@ -644,18 +888,50 @@ spec:
                 # 3. Wait for local vLLM and all peer vLLM pods to become healthy.
                 wait_health "http://127.0.0.1:8400/health" "$VLLM_PID" "$OUT/vllm_initiator.log"
                 PEER_HOSTS=()
+                PREFILL_HOSTS=("127.0.0.1")
+                PREFILL_PORTS=(8400)
+                DECODE_HOSTS=()
+                DECODE_PORTS=()
                 METRICS_EPS="http://127.0.0.1:8400"
+                PREFILL_METRICS_EPS="http://127.0.0.1:8400"
+                DECODE_METRICS_EPS=""
                 ROUTER_BACKENDS=("127.0.0.1:8400")
-                PEER_PORT=$([ "$MODE" = "disagg_1p1d" ] && echo 9400 || echo 8400)
-                for idx in $(seq 0 $(( PEERS - 1 ))); do
-                  ph="${JS_NAME}-peer-${idx}-0.${JS_NAME}"
-                  wait_health "http://${ph}:${PEER_PORT}/health"
-                  PEER_HOSTS+=("$ph")
-                  METRICS_EPS="${METRICS_EPS},http://${ph}:${PEER_PORT}"
-                  ROUTER_BACKENDS+=("${ph}:${PEER_PORT}")
-                done
+                if [ "$MODE" = "xpyd_multi" ]; then
+                  EXTRA_PREFILLS=$(( NUM_PREFILL - 1 ))
+                  for idx in $(seq 0 $(( PEERS - 1 ))); do
+                    ph="${JS_NAME}-peer-${idx}-0.${JS_NAME}"
+                    if [ "$idx" -lt "$EXTRA_PREFILLS" ]; then
+                      wait_health "http://${ph}:8400/health"
+                      PREFILL_HOSTS+=("$ph")
+                      PREFILL_PORTS+=(8400)
+                      METRICS_EPS="${METRICS_EPS},http://${ph}:8400"
+                      PREFILL_METRICS_EPS="${PREFILL_METRICS_EPS},http://${ph}:8400"
+                    else
+                      wait_health "http://${ph}:9400/health"
+                      DECODE_HOSTS+=("$ph")
+                      DECODE_PORTS+=(9400)
+                      METRICS_EPS="${METRICS_EPS},http://${ph}:9400"
+                      DECODE_METRICS_EPS="${DECODE_METRICS_EPS:+${DECODE_METRICS_EPS},}http://${ph}:9400"
+                    fi
+                  done
+                else
+                  PEER_PORT=$([ "$MODE" = "disagg_1p1d" ] && echo 9400 || echo 8400)
+                  for idx in $(seq 0 $(( PEERS - 1 ))); do
+                    ph="${JS_NAME}-peer-${idx}-0.${JS_NAME}"
+                    wait_health "http://${ph}:${PEER_PORT}/health"
+                    PEER_HOSTS+=("$ph")
+                    METRICS_EPS="${METRICS_EPS},http://${ph}:${PEER_PORT}"
+                    ROUTER_BACKENDS+=("${ph}:${PEER_PORT}")
+                    if [ "$MODE" = "disagg_1p1d" ]; then
+                      DECODE_HOSTS+=("$ph")
+                      DECODE_PORTS+=(9400)
+                      DECODE_METRICS_EPS="${DECODE_METRICS_EPS:+${DECODE_METRICS_EPS},}http://${ph}:9400"
+                    fi
+                  done
+                fi
 
                 # 4. Launch front-end router / disagg proxy on :8000.
+                SPLIT_METRICS_ARGS=()
                 if [ "$MODE" = "offload_cluster" ]; then
                   python3 "$B/vllm_bench/rr_router.py" \
                     --host 0.0.0.0 --port 8000 \
@@ -668,18 +944,34 @@ spec:
                     BENCH_ARGS="--scenarios ${SCENARIOS:-shared_prefix_offload,multiturn_chat,fast25_conversation,fast25_toolagent} --num-prefixes 8 --prefix-tokens 8192 --suffix-tokens 128 --output-tokens 128 --num-prompts 80 --qps ${QPS}"
                   fi
                 else
-                  DECODER_PORTS=()
-                  for _ in "${PEER_HOSTS[@]}"; do DECODER_PORTS+=(9400); done
                   python3 "$B/vllm_bench/toy_proxy_server.py" \
                     --host 0.0.0.0 --port 8000 \
-                    --prefiller-hosts 127.0.0.1 --prefiller-ports 8400 \
-                    --decoder-hosts "${PEER_HOSTS[@]}" --decoder-ports "${DECODER_PORTS[@]}" \
+                    --prefiller-hosts "${PREFILL_HOSTS[@]}" --prefiller-ports "${PREFILL_PORTS[@]}" \
+                    --decoder-hosts "${DECODE_HOSTS[@]}" --decoder-ports "${DECODE_PORTS[@]}" \
+                    --decode-routing "$DECODE_ROUTING" \
                     >"$OUT/proxy.log" 2>&1 &
                   BG_PIDS+=($!)
-                  wait_tcp 127.0.0.1 8000
-                  if [ -z "$BENCH_ARGS" ]; then
-                    BENCH_ARGS="--scenarios ${SCENARIOS:-disagg_slo_sweep} --prefix-tokens 4096 --output-tokens 128 --num-prompts 48 --qps-sweep 1,2,4"
+                  wait_health "http://127.0.0.1:8000/healthcheck"
+                  SPLIT_METRICS_ARGS=(
+                    --prefill-metrics-endpoints "$PREFILL_METRICS_EPS"
+                    --decode-metrics-endpoints "$DECODE_METRICS_EPS"
+                  )
+                  if [ "$MODE" = "xpyd_multi" ]; then
+                    if [ -z "$BENCH_ARGS" ]; then
+                      SCALED_PROMPTS=$(( 80 + 160 * NUM_PREFILL ))
+                      SCALED_CONC=$(( 16 * NUM_PREFILL ))
+                      BENCH_ARGS="--scenarios ${SCENARIOS:-shared_prefix_offload} --num-prefixes 80 --prefix-tokens 9216 --suffix-tokens 128 --output-tokens 128 --num-prompts ${SCALED_PROMPTS} --max-concurrency ${SCALED_CONC} --qps ${QPS} --ttft-slo-ms 2000 --tpot-slo-ms 50"
+                    fi
+                  else
+                    if [ -z "$BENCH_ARGS" ]; then
+                      BENCH_ARGS="--scenarios ${SCENARIOS:-disagg_slo_sweep} --prefix-tokens 4096 --output-tokens 128 --num-prompts 48 --qps-sweep 1,2,4"
+                    fi
                   fi
+                fi
+
+                COHERENCE_ARGS=()
+                if [ "$CHECK_COHERENCE" = "1" ]; then
+                  COHERENCE_ARGS=(--check-coherence --coherence-prefix-tokens "$COHERENCE_PREFIX_TOKENS")
                 fi
 
                 PROFILE_BENCH_ARGS=()
@@ -691,16 +983,25 @@ spec:
                   )
                 fi
 
+                BENCH_LABEL="torchtpu_${MODE}_${BACKEND}"
+                OUT_JSON="$OUT/vllm_${MODE}_${BACKEND}.json"
+                if [ "$MODE" = "xpyd_multi" ]; then
+                  BENCH_LABEL="torchtpu_${NUM_PREFILL}p${NUM_DECODE}d_${BACKEND}"
+                  OUT_JSON="$OUT/vllm_${NUM_PREFILL}p${NUM_DECODE}d_${BACKEND}.json"
+                fi
+
                 # 5. Execute Tier 3 serving benchmark harness and persist metrics.
                 # shellcheck disable=SC2086
                 python3 "$B/vllm_bench/serve_bench.py" \
                   --mode run \
                   --endpoint "http://127.0.0.1:8000" \
                   --metrics-endpoints "$METRICS_EPS" \
+                  "${SPLIT_METRICS_ARGS[@]}" \
                   --model "$MODEL" \
-                  --label "torchtpu_${MODE}_${BACKEND}" \
+                  --label "$BENCH_LABEL" \
                   --trace-dir "$B/traces" \
-                  --output-json "$OUT/vllm_${MODE}_${BACKEND}.json" \
+                  --output-json "$OUT_JSON" \
+                  "${COHERENCE_ARGS[@]}" \
                   "${PROFILE_BENCH_ARGS[@]}" \
                   $BENCH_ARGS \
                   | tee "$OUT/bench.log"
@@ -731,7 +1032,8 @@ spec:
                 fi
 
                 echo "=== Connector / transfer audit log tail (initiator) ==="
-                grep -E "TPUMooncakeOffloadingConnector|TPUMooncakeConnector|TPUMooncakeOffloadingManager|External prefix cache hit rate|TPURaiden" "$OUT/vllm_initiator.log" | tail -n 30 || true
+                grep -E "TPUMooncakeOffloadingConnector|TPUMooncakeConnector|TPUMooncakeOffloadingManager|TPUMultiConnector|External prefix cache hit rate|TPURaiden" "$OUT/vllm_initiator.log" | tail -n 30 || true
+                ls -lh "$OUT"/vllm_*.log "$OUT"/peer/vllm_*.log 2>/dev/null || true
               resources:
                 limits:
                   cpu: "{{ .CPU | default "120" }}"
