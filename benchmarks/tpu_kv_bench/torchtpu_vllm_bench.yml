@@ -19,6 +19,7 @@
 #   KV_CACHE_DTYPE, BLOCK_SIZE, HOST_CACHE_GB, LOCAL_BUFFER_MB, TENT_PROTOCOL,
 #   TENT_CONNECTIONS, TRANSFER_THREADS, UNIFIED_BLOCK_POOL, ATTENTION_BACKEND,
 #   NUM_GPU_BLOCKS_OVERRIDE, MAX_NUM_SEQS, ROUTER_POLICY, RAIDEN_ADMISSION_FLAG,
+#   ENABLE_XPROF, XPROF_START_DELAY_S, XPROF_DURATION_S, SCENARIOS, QPS,
 #   HF_TOKEN, VLLM_EXTRA_ARGS, BENCH_ARGS, CPU, MEMORY.
 apiVersion: jobset.x-k8s.io/v1alpha2
 kind: JobSet
@@ -128,10 +129,21 @@ spec:
                 NUM_GPU_BLOCKS_OVERRIDE="{{ .NUM_GPU_BLOCKS_OVERRIDE | default "" }}"
                 MAX_NUM_SEQS="{{ .MAX_NUM_SEQS | default "" }}"
                 RAIDEN_ADMISSION_FLAG="{{ .RAIDEN_ADMISSION_FLAG | default "TPU_RAIDEN_QWEN35_ADMISSION" }}"
+                ENABLE_XPROF="{{ .ENABLE_XPROF | default "0" }}"
                 VLLM_EXTRA_ARGS="{{ .VLLM_EXTRA_ARGS | default "" }}"
                 NODE_ID=$(( ${PEER_INDEX:-0} + 1 ))
 
                 export TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL="$UNIFIED_BLOCK_POOL"
+                XPROF_LOCAL_DIR=""
+                if [ "$ENABLE_XPROF" = "1" ]; then
+                  # Keep phased profiler off so HTTP /start_profile + /stop_profile captures
+                  # one continuous steady-state XProf window across all TP ranks.
+                  unset USE_PHASED_PROFILER
+                  export VLLM_SERVER_DEV_MODE=1
+                  XPROF_LOCAL_DIR="/tmp/xprof_peer_${PEER_INDEX:-0}"
+                  rm -rf "$XPROF_LOCAL_DIR"
+                  mkdir -p "$XPROF_LOCAL_DIR"
+                fi
 
                 # Fail fast if overlay precedence or Mooncake/tpu-sync imports fail.
                 python3 -c "
@@ -183,6 +195,13 @@ spec:
                 [ -n "$ATTENTION_BACKEND" ] && COMMON_ARGS+=(--attention-backend "$ATTENTION_BACKEND")
                 [ -n "$NUM_GPU_BLOCKS_OVERRIDE" ] && COMMON_ARGS+=(--num-gpu-blocks-override "$NUM_GPU_BLOCKS_OVERRIDE")
                 [ -n "$MAX_NUM_SEQS" ] && COMMON_ARGS+=(--max-num-seqs "$MAX_NUM_SEQS")
+                if [ "$ENABLE_XPROF" = "1" ]; then
+                  COMMON_ARGS+=(
+                    --profiler-config.profiler torch
+                    --profiler-config.torch_profiler_dir "$XPROF_LOCAL_DIR"
+                    --profiler-config.ignore_frontend true
+                  )
+                fi
 
                 if [ "$MODE" = "offload_cluster" ]; then
                   PORT=8400
@@ -244,15 +263,62 @@ spec:
                 mkdir -p "$PEER_OUT"
                 PEER_LOG="$PEER_OUT/vllm_peer_${PEER_INDEX:-0}.log"
                 LOCAL_PEER_LOG="/tmp/vllm_peer_${PEER_INDEX:-0}.log"
+                PEER_XPROF_OUT="${CDK_OUTPUT_DIR:-/tmp/torchtpu_vllm_bench}/xprof_peer_${PEER_INDEX:-0}"
                 : >"$LOCAL_PEER_LOG"
-                echo "[peer $NODE_ID] starting vllm serve mode=$MODE backend=$BACKEND port=$PORT ip=$MY_IP init=$INIT_IP log=$PEER_LOG"
-                # Persist peer logs to GCS both periodically and on graceful shutdown
-                # so decode/offload transfer audit lines remain readable even when
-                # kubectl/cdk log streaming is restricted on shared clusters.
+                echo "[peer $NODE_ID] starting vllm serve mode=$MODE backend=$BACKEND port=$PORT ip=$MY_IP init=$INIT_IP log=$PEER_LOG xprof=$ENABLE_XPROF"
+                sync_peer_xprof() {
+                  local force="${1:-0}"
+                  [ "$ENABLE_XPROF" = "1" ] && [ -n "$XPROF_LOCAL_DIR" ] && [ -d "$XPROF_LOCAL_DIR" ] || return 0
+                  [ -f "$PEER_XPROF_OUT/.xprof_synced" ] && return 0
+                  local n_pb=0 n_markers=0
+                  if [ -d "$XPROF_LOCAL_DIR/plugins/profile" ]; then
+                    n_pb=$(find "$XPROF_LOCAL_DIR/plugins/profile" -type f -name "*.xplane.pb" 2>/dev/null | wc -l || echo 0)
+                  fi
+                  n_markers=$(find "$XPROF_LOCAL_DIR" -maxdepth 1 -name ".canonical_ts_*" 2>/dev/null | wc -l || echo 0)
+                  if [ "$force" = "1" ]; then
+                    [ "$n_pb" -gt 0 ] || return 0
+                  else
+                    [ "$n_pb" -ge "$TP_SIZE" ] && [ "$n_markers" -eq 0 ] || return 0
+                  fi
+                  python3 -m vllm_torchtpu.tools.merge_xplane "$XPROF_LOCAL_DIR" \
+                    -o "$XPROF_LOCAL_DIR/merged_peer_${PEER_INDEX:-0}.xplane.pb" 2>&1 || true
+                  mkdir -p "$PEER_XPROF_OUT"
+                  cp -a "$XPROF_LOCAL_DIR/." "$PEER_XPROF_OUT/" 2>/dev/null || true
+                  echo "synced $(date -u +%FT%TZ) xplane_count=$n_pb" > "$PEER_XPROF_OUT/.xprof_synced"
+                  echo "[peer $NODE_ID] synced $n_pb xplane trace(s) to $PEER_XPROF_OUT"
+                }
+                # Persist peer logs (and opt-in XProf traces) to GCS both periodically
+                # and on graceful shutdown so decode/offload audit trails remain readable
+                # even when kubectl/cdk log streaming is restricted on shared clusters.
                 (
+                  set +e
+                  tick=0
+                  stable_polls=0
+                  prev_pb=0
                   while true; do
-                    sleep 15
-                    cp -f "$LOCAL_PEER_LOG" "$PEER_LOG" 2>/dev/null || true
+                    if [ "$ENABLE_XPROF" = "1" ]; then
+                      sleep 3
+                      tick=$((tick + 3))
+                      if [ ! -f "$PEER_XPROF_OUT/.xprof_synced" ] && [ -d "$XPROF_LOCAL_DIR/plugins/profile" ]; then
+                        cur_pb=$(find "$XPROF_LOCAL_DIR/plugins/profile" -type f -name "*.xplane.pb" 2>/dev/null | wc -l)
+                        cur_markers=$(find "$XPROF_LOCAL_DIR" -maxdepth 1 -name ".canonical_ts_*" 2>/dev/null | wc -l)
+                        if [ "$cur_pb" -ge "$TP_SIZE" ] && [ "$cur_markers" -eq 0 ]; then
+                          sync_peer_xprof 0
+                        elif [ "$cur_pb" -gt 0 ] && [ "$cur_markers" -eq 0 ] && [ "$cur_pb" -eq "$prev_pb" ]; then
+                          stable_polls=$((stable_polls + 1))
+                          [ "$stable_polls" -ge 2 ] && sync_peer_xprof 1
+                        else
+                          stable_polls=0
+                        fi
+                        prev_pb=$cur_pb
+                      fi
+                      if (( tick % 15 == 0 )); then
+                        cp -f "$LOCAL_PEER_LOG" "$PEER_LOG" 2>/dev/null || true
+                      fi
+                    else
+                      sleep 15
+                      cp -f "$LOCAL_PEER_LOG" "$PEER_LOG" 2>/dev/null || true
+                    fi
                   done
                 ) &
                 SYNC_PID=$!
@@ -265,6 +331,7 @@ spec:
                 flush_peer_log() {
                   kill "$SYNC_PID" "$TAIL_PID" 2>/dev/null || true
                   cp -f "$LOCAL_PEER_LOG" "$PEER_LOG" 2>/dev/null || true
+                  sync_peer_xprof 1
                 }
                 trap 'kill -TERM "$VLLM_PID" 2>/dev/null || true; wait "$VLLM_PID" 2>/dev/null || true; flush_peer_log' TERM INT
                 trap flush_peer_log EXIT
@@ -378,10 +445,23 @@ spec:
                 MAX_NUM_SEQS="{{ .MAX_NUM_SEQS | default "" }}"
                 ROUTER_POLICY="{{ .ROUTER_POLICY | default "round_robin" }}"
                 RAIDEN_ADMISSION_FLAG="{{ .RAIDEN_ADMISSION_FLAG | default "TPU_RAIDEN_QWEN35_ADMISSION" }}"
+                ENABLE_XPROF="{{ .ENABLE_XPROF | default "0" }}"
+                XPROF_START_DELAY_S="{{ .XPROF_START_DELAY_S | default "4.0" }}"
+                XPROF_DURATION_S="{{ .XPROF_DURATION_S | default "4.0" }}"
+                SCENARIOS="{{ .SCENARIOS | default "" }}"
+                QPS="{{ .QPS | default "2.0" }}"
                 VLLM_EXTRA_ARGS="{{ .VLLM_EXTRA_ARGS | default "" }}"
                 BENCH_ARGS="{{ .BENCH_ARGS | default "" }}"
 
                 export TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL="$UNIFIED_BLOCK_POOL"
+                XPROF_LOCAL_DIR=""
+                if [ "$ENABLE_XPROF" = "1" ]; then
+                  unset USE_PHASED_PROFILER
+                  export VLLM_SERVER_DEV_MODE=1
+                  XPROF_LOCAL_DIR="/tmp/xprof_initiator"
+                  rm -rf "$XPROF_LOCAL_DIR"
+                  mkdir -p "$XPROF_LOCAL_DIR"
+                fi
 
                 # Fail fast if overlay precedence or Mooncake/tpu-sync imports fail.
                 python3 -c "
@@ -499,6 +579,13 @@ spec:
                 [ -n "$ATTENTION_BACKEND" ] && COMMON_ARGS+=(--attention-backend "$ATTENTION_BACKEND")
                 [ -n "$NUM_GPU_BLOCKS_OVERRIDE" ] && COMMON_ARGS+=(--num-gpu-blocks-override "$NUM_GPU_BLOCKS_OVERRIDE")
                 [ -n "$MAX_NUM_SEQS" ] && COMMON_ARGS+=(--max-num-seqs "$MAX_NUM_SEQS")
+                if [ "$ENABLE_XPROF" = "1" ]; then
+                  COMMON_ARGS+=(
+                    --profiler-config.profiler torch
+                    --profiler-config.torch_profiler_dir "$XPROF_LOCAL_DIR"
+                    --profiler-config.ignore_frontend true
+                  )
+                fi
 
                 if [ "$MODE" = "offload_cluster" ]; then
                   COMMON_ARGS+=(--enable-prefix-caching --enable-chunked-prefill)
@@ -578,7 +665,7 @@ spec:
                   BG_PIDS+=($!)
                   wait_health "http://127.0.0.1:8000/health"
                   if [ -z "$BENCH_ARGS" ]; then
-                    BENCH_ARGS="--scenarios shared_prefix_offload,multiturn_chat,fast25_conversation,fast25_toolagent --num-prefixes 8 --prefix-tokens 8192 --suffix-tokens 128 --output-tokens 128 --num-prompts 80 --qps 2.0"
+                    BENCH_ARGS="--scenarios ${SCENARIOS:-shared_prefix_offload,multiturn_chat,fast25_conversation,fast25_toolagent} --num-prefixes 8 --prefix-tokens 8192 --suffix-tokens 128 --output-tokens 128 --num-prompts 80 --qps ${QPS}"
                   fi
                 else
                   DECODER_PORTS=()
@@ -591,8 +678,17 @@ spec:
                   BG_PIDS+=($!)
                   wait_tcp 127.0.0.1 8000
                   if [ -z "$BENCH_ARGS" ]; then
-                    BENCH_ARGS="--scenarios disagg_slo_sweep --prefix-tokens 4096 --output-tokens 128 --num-prompts 48 --qps-sweep 1,2,4"
+                    BENCH_ARGS="--scenarios ${SCENARIOS:-disagg_slo_sweep} --prefix-tokens 4096 --output-tokens 128 --num-prompts 48 --qps-sweep 1,2,4"
                   fi
+                fi
+
+                PROFILE_BENCH_ARGS=()
+                if [ "$ENABLE_XPROF" = "1" ]; then
+                  PROFILE_BENCH_ARGS=(
+                    --profile-endpoints "$METRICS_EPS"
+                    --profile-start-delay-s "$XPROF_START_DELAY_S"
+                    --profile-duration-s "$XPROF_DURATION_S"
+                  )
                 fi
 
                 # 5. Execute Tier 3 serving benchmark harness and persist metrics.
@@ -605,8 +701,34 @@ spec:
                   --label "torchtpu_${MODE}_${BACKEND}" \
                   --trace-dir "$B/traces" \
                   --output-json "$OUT/vllm_${MODE}_${BACKEND}.json" \
+                  "${PROFILE_BENCH_ARGS[@]}" \
                   $BENCH_ARGS \
                   | tee "$OUT/bench.log"
+
+                if [ "$ENABLE_XPROF" = "1" ]; then
+                  echo "=== Persisting XProf traces to GCS ($OUT/xprof_initiator & $OUT/xprof_peer_*) ==="
+                  python3 -m vllm_torchtpu.tools.merge_xplane "$XPROF_LOCAL_DIR" \
+                    -o "$XPROF_LOCAL_DIR/merged_initiator.xplane.pb" 2>&1 || true
+                  mkdir -p "$OUT/xprof_initiator"
+                  cp -a "$XPROF_LOCAL_DIR/." "$OUT/xprof_initiator/"
+                  INIT_XPLANES=$(find "$OUT/xprof_initiator" -type f -name "*.xplane.pb" | wc -l)
+                  echo "[initiator] persisted $INIT_XPLANES xplane file(s) under $OUT/xprof_initiator"
+                  for idx in $(seq 0 $(( PEERS - 1 ))); do
+                    sentinel="$OUT/xprof_peer_${idx}/.xprof_synced"
+                    echo "[initiator] waiting for peer $idx xprof sync ($sentinel)..."
+                    for _ in $(seq 1 45); do
+                      [ -f "$sentinel" ] && break
+                      sleep 2
+                    done
+                    if [ -f "$sentinel" ]; then
+                      echo "[initiator] peer $idx xprof synced: $(cat "$sentinel")"
+                    else
+                      echo "[initiator] WARNING: peer $idx xprof sentinel not observed within 90s" >&2
+                    fi
+                  done
+                  find "$OUT"/xprof_* -type f -name "*.xplane.pb" -exec ls -lh {} + 2>/dev/null || true
+                  [ "$INIT_XPLANES" -gt 0 ] || { echo "[initiator] ERROR: no .xplane.pb traces produced!" >&2; exit 1; }
+                fi
 
                 echo "=== Connector / transfer audit log tail (initiator) ==="
                 grep -E "TPUMooncakeOffloadingConnector|TPUMooncakeConnector|TPUMooncakeOffloadingManager|External prefix cache hit rate|TPURaiden" "$OUT/vllm_initiator.log" | tail -n 30 || true

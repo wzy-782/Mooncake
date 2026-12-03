@@ -545,6 +545,26 @@ async def send_streaming_completion(
     )
 
 
+def _post_profile_action(
+    ep: str, action: str, timeout: float = 180.0
+) -> Tuple[str, int, str]:
+    """Send POST /{action}_profile to a vLLM server endpoint."""
+    url = ep if "://" in ep else f"http://{ep}"
+    u = urlparse(url)
+    host = u.hostname or "127.0.0.1"
+    port = int(u.port or 8000)
+    try:
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        conn.request("POST", f"/{action}_profile", body=b"", headers={"Content-Length": "0"})
+        resp = conn.getresponse()
+        detail = resp.read().decode("utf-8", errors="replace").strip()[:200]
+        status = int(resp.status)
+        conn.close()
+        return ep, status, detail
+    except Exception as exc:  # noqa: BLE001
+        return ep, 0, str(exc)
+
+
 async def run_scenario(
     *,
     endpoint: str,
@@ -553,6 +573,10 @@ async def run_scenario(
     max_concurrency: int,
     ttft_slo_ms: float,
     tpot_slo_ms: float,
+    profile_endpoints: Sequence[str] = (),
+    profile_start_delay_s: float = 4.0,
+    profile_duration_s: float = 4.0,
+    profile_meta_out: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[ServeRequestResult], float]:
     url = endpoint if "://" in endpoint else f"http://{endpoint}"
     u = urlparse(url)
@@ -562,17 +586,113 @@ async def run_scenario(
     sem = asyncio.Semaphore(max(1, max_concurrency))
     t0 = time.perf_counter()
 
+    warm_remaining = sum(1 for r in requests if r.phase == "warm")
+    warm_done_evt = asyncio.Event()
+    if warm_remaining == 0:
+        warm_done_evt.set()
+    scenario_done_evt = asyncio.Event()
+
     async def _dispatch(req: ServeRequest) -> ServeRequestResult:
+        nonlocal warm_remaining
         delay = req.arrival_s - (time.perf_counter() - t0)
         if delay > 0:
             await asyncio.sleep(delay)
-        async with sem:
-            return await send_streaming_completion(
-                host, port, model, req, ttft_slo_ms=ttft_slo_ms, tpot_slo_ms=tpot_slo_ms
-            )
+        try:
+            async with sem:
+                return await send_streaming_completion(
+                    host, port, model, req, ttft_slo_ms=ttft_slo_ms, tpot_slo_ms=tpot_slo_ms
+                )
+        finally:
+            if req.phase == "warm":
+                warm_remaining -= 1
+                if warm_remaining <= 0:
+                    warm_done_evt.set()
 
+    async def _profile_window() -> Dict[str, Any]:
+        meta: Dict[str, Any] = {
+            "endpoints": list(profile_endpoints),
+            "start_delay_s": profile_start_delay_s,
+            "duration_s": profile_duration_s,
+            "started": False,
+            "stopped": False,
+            "start_statuses": {},
+            "stop_statuses": {},
+        }
+        # Wait until cold warmup requests complete (or scenario ends early).
+        wait_warm = asyncio.create_task(warm_done_evt.wait())
+        wait_done = asyncio.create_task(scenario_done_evt.wait())
+        try:
+            await asyncio.wait({wait_warm, wait_done}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            wait_warm.cancel()
+            wait_done.cancel()
+        if scenario_done_evt.is_set():
+            meta["error"] = "scenario completed before warmup finished"
+            print(f"[serve_bench] XProf skipped: {meta['error']}", flush=True)
+            return meta
+
+        meta["warm_done_at_s"] = round(time.perf_counter() - t0, 3)
+        if profile_start_delay_s > 0:
+            try:
+                await asyncio.wait_for(scenario_done_evt.wait(), timeout=profile_start_delay_s)
+                meta["error"] = "scenario completed during profile_start_delay_s"
+                print(f"[serve_bench] XProf skipped: {meta['error']}", flush=True)
+                return meta
+            except asyncio.TimeoutError:
+                pass
+
+        meta["started_at_s"] = round(time.perf_counter() - t0, 3)
+        start_res = await asyncio.gather(
+            *(asyncio.to_thread(_post_profile_action, ep, "start", 120.0) for ep in profile_endpoints)
+        )
+        meta["start_statuses"] = {ep: st for ep, st, _ in start_res}
+        start_errs = {ep: msg for ep, st, msg in start_res if st != 200}
+        if start_errs:
+            meta["start_errors"] = start_errs
+        started_eps = [ep for ep, st, _ in start_res if st == 200]
+        meta["started"] = bool(started_eps)
+        print(
+            f"[serve_bench] XProf start_profile at t={meta['started_at_s']:.2f}s "
+            f"(warm_done={meta['warm_done_at_s']:.2f}s): {meta['start_statuses']}",
+            flush=True,
+        )
+        if not started_eps:
+            return meta
+
+        try:
+            try:
+                await asyncio.wait_for(scenario_done_evt.wait(), timeout=max(0.05, profile_duration_s))
+            except asyncio.TimeoutError:
+                pass
+        finally:
+            t_stop0 = time.perf_counter()
+            meta["stop_requested_at_s"] = round(t_stop0 - t0, 3)
+            stop_res = await asyncio.gather(
+                *(asyncio.to_thread(_post_profile_action, ep, "stop", 180.0) for ep in started_eps)
+            )
+            meta["stop_rpc_s"] = round(time.perf_counter() - t_stop0, 3)
+            meta["stop_statuses"] = {ep: st for ep, st, _ in stop_res}
+            stop_errs = {ep: msg for ep, st, msg in stop_res if st != 200}
+            if stop_errs:
+                meta["stop_errors"] = stop_errs
+            meta["stopped"] = all(st == 200 for _, st, _ in stop_res)
+            print(
+                f"[serve_bench] XProf stop_profile at t={meta['stop_requested_at_s']:.2f}s "
+                f"(rpc={meta['stop_rpc_s']:.2f}s): {meta['stop_statuses']}",
+                flush=True,
+            )
+        return meta
+
+    prof_task = asyncio.create_task(_profile_window()) if profile_endpoints else None
     tasks = [asyncio.create_task(_dispatch(r)) for r in requests]
-    results = await asyncio.gather(*tasks)
+    try:
+        results = await asyncio.gather(*tasks)
+    finally:
+        scenario_done_evt.set()
+        if prof_task is not None:
+            prof_meta = await prof_task
+            if profile_meta_out is not None:
+                profile_meta_out.update(prof_meta)
     elapsed_s = time.perf_counter() - t0
     return list(results), elapsed_s
 
@@ -708,6 +828,7 @@ async def run_self_test_mock() -> None:
     """Spins up a tiny local mock streaming vLLM server and validates serve_bench."""
     metrics_state = {"queries": 0, "hits": 0, "ext_queries": 0, "ext_hits": 0}
     seen_prefixes: set[str] = set()
+    profile_events: List[Tuple[str, int]] = []
 
     async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         try:
@@ -725,6 +846,12 @@ async def run_self_test_mock() -> None:
                 if hs.startswith("content-length:"):
                     content_len = int(hs.split(":", 1)[1].strip())
             body = await reader.readexactly(content_len) if content_len > 0 else b""
+
+            if path in ("/start_profile", "/stop_profile"):
+                profile_events.append((path, metrics_state["queries"]))
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                await writer.drain()
+                return
 
             if path == "/metrics":
                 txt = (
@@ -789,9 +916,12 @@ async def run_self_test_mock() -> None:
             num_prompts=12, request_rate=20.0,
         )
         m0 = await asyncio.to_thread(scrape_prometheus_metrics, [ep])
+        prof_meta: Dict[str, Any] = {}
         res, dt = await run_scenario(
             endpoint=ep, model="mock-model", requests=reqs,
             max_concurrency=4, ttft_slo_ms=500.0, tpot_slo_ms=50.0,
+            profile_endpoints=[ep], profile_start_delay_s=0.05, profile_duration_s=0.05,
+            profile_meta_out=prof_meta,
         )
         m1 = await asyncio.to_thread(scrape_prometheus_metrics, [ep])
         delta = diff_prometheus_metrics(m0, m1)
@@ -803,6 +933,9 @@ async def run_self_test_mock() -> None:
         print(format_serving_comparison([summary]), flush=True)
         assert summary["requests_ok"] == 9 and summary["requests_failed"] == 0, summary
         assert summary["server_metrics"]["external_prefix_hit_rate"] > 0.5, summary
+        assert prof_meta.get("started") and prof_meta.get("stopped"), prof_meta
+        assert [ev[0] for ev in profile_events] == ["/start_profile", "/stop_profile"], profile_events
+        assert profile_events[0][1] >= 30, f"expected start_profile after 3 warm reqs: {profile_events}"
         print("[serve_bench] mock self-test PASSED", flush=True)
     finally:
         server.close()
@@ -836,6 +969,23 @@ def main() -> None:
     p.add_argument("--ttft-slo-ms", type=float, default=2000.0)
     p.add_argument("--tpot-slo-ms", type=float, default=50.0)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument(
+        "--profile-endpoints",
+        default="",
+        help="Optional comma-separated vLLM server endpoints to trigger /start_profile and /stop_profile on",
+    )
+    p.add_argument(
+        "--profile-start-delay-s",
+        type=float,
+        default=4.0,
+        help="Seconds after warmup completion before calling /start_profile",
+    )
+    p.add_argument(
+        "--profile-duration-s",
+        type=float,
+        default=4.0,
+        help="Duration in seconds between /start_profile and /stop_profile",
+    )
     p.add_argument("--output-json", default="/tmp/vllm_bench_result.json")
     p.add_argument("--compare-files", nargs="*", default=[])
     args = p.parse_args()
@@ -856,6 +1006,9 @@ def main() -> None:
     metrics_eps = [x.strip() for x in args.metrics_endpoints.split(",") if x.strip()]
     if not metrics_eps:
         metrics_eps = [args.endpoint]
+    profile_eps = [x.strip() for x in args.profile_endpoints.split(",") if x.strip()]
+    profile_triggered = False
+    xprof_records: List[Dict[str, Any]] = []
 
     scenarios = [s.strip() for s in args.scenarios.split(",") if s.strip()]
     summaries: List[Dict[str, Any]] = []
@@ -873,6 +1026,10 @@ def main() -> None:
                     seed=args.seed,
                 )
                 m0 = scrape_prometheus_metrics(metrics_eps)
+                prof_meta: Dict[str, Any] = {}
+                use_prof = profile_eps if (profile_eps and not profile_triggered) else ()
+                if use_prof:
+                    profile_triggered = True
                 res, dt = asyncio.run(
                     run_scenario(
                         endpoint=args.endpoint,
@@ -881,20 +1038,27 @@ def main() -> None:
                         max_concurrency=args.max_concurrency,
                         ttft_slo_ms=args.ttft_slo_ms,
                         tpot_slo_ms=args.tpot_slo_ms,
+                        profile_endpoints=use_prof,
+                        profile_start_delay_s=args.profile_start_delay_s,
+                        profile_duration_s=args.profile_duration_s,
+                        profile_meta_out=prof_meta if use_prof else None,
                     )
                 )
                 m1 = scrape_prometheus_metrics(metrics_eps)
-                summaries.append(
-                    summarize_scenario(
-                        label=args.label,
-                        scenario=scen_name,
-                        results=res,
-                        elapsed_s=dt,
-                        prom_delta=diff_prometheus_metrics(m0, m1),
-                        ttft_slo_ms=args.ttft_slo_ms,
-                        tpot_slo_ms=args.tpot_slo_ms,
-                    )
+                s_item = summarize_scenario(
+                    label=args.label,
+                    scenario=scen_name,
+                    results=res,
+                    elapsed_s=dt,
+                    prom_delta=diff_prometheus_metrics(m0, m1),
+                    ttft_slo_ms=args.ttft_slo_ms,
+                    tpot_slo_ms=args.tpot_slo_ms,
                 )
+                if use_prof:
+                    prof_meta["scenario"] = scen_name
+                    s_item["xprof"] = prof_meta
+                    xprof_records.append(prof_meta)
+                summaries.append(s_item)
             continue
 
         if scen == "shared_prefix_offload":
@@ -932,6 +1096,10 @@ def main() -> None:
 
         print(f"[serve_bench] running {args.label} / {scen} ({len(reqs)} prompts)...", flush=True)
         m0 = scrape_prometheus_metrics(metrics_eps)
+        prof_meta = {}
+        use_prof = profile_eps if (profile_eps and not profile_triggered) else ()
+        if use_prof:
+            profile_triggered = True
         res, dt = asyncio.run(
             run_scenario(
                 endpoint=args.endpoint,
@@ -940,36 +1108,49 @@ def main() -> None:
                 max_concurrency=args.max_concurrency,
                 ttft_slo_ms=args.ttft_slo_ms,
                 tpot_slo_ms=args.tpot_slo_ms,
+                profile_endpoints=use_prof,
+                profile_start_delay_s=args.profile_start_delay_s,
+                profile_duration_s=args.profile_duration_s,
+                profile_meta_out=prof_meta if use_prof else None,
             )
         )
         m1 = scrape_prometheus_metrics(metrics_eps)
-        summaries.append(
-            summarize_scenario(
-                label=args.label,
-                scenario=scen,
-                results=res,
-                elapsed_s=dt,
-                prom_delta=diff_prometheus_metrics(m0, m1),
-                ttft_slo_ms=args.ttft_slo_ms,
-                tpot_slo_ms=args.tpot_slo_ms,
-            )
+        s_item = summarize_scenario(
+            label=args.label,
+            scenario=scen,
+            results=res,
+            elapsed_s=dt,
+            prom_delta=diff_prometheus_metrics(m0, m1),
+            ttft_slo_ms=args.ttft_slo_ms,
+            tpot_slo_ms=args.tpot_slo_ms,
         )
+        if use_prof:
+            prof_meta["scenario"] = scen
+            s_item["xprof"] = prof_meta
+            xprof_records.append(prof_meta)
+        summaries.append(s_item)
 
     table = format_serving_comparison(summaries)
     print(table, flush=True)
     os.makedirs(os.path.dirname(os.path.abspath(args.output_json)), exist_ok=True)
+    out_doc: Dict[str, Any] = {
+        "label": args.label,
+        "model": args.model,
+        "endpoint": args.endpoint,
+        "summaries": summaries,
+    }
+    if xprof_records:
+        out_doc["xprof"] = xprof_records
     with open(args.output_json, "w", encoding="utf-8") as f:
-        json.dump(
-            {
-                "label": args.label,
-                "model": args.model,
-                "endpoint": args.endpoint,
-                "summaries": summaries,
-            },
-            f,
-            indent=2,
-        )
+        json.dump(out_doc, f, indent=2)
     print(f"[serve_bench] saved {args.output_json}", flush=True)
+
+    if xprof_records:
+        for rec in xprof_records:
+            start_ok = rec.get("started") and all(st == 200 for st in rec.get("start_statuses", {}).values())
+            stop_ok = rec.get("stopped") and all(st == 200 for st in rec.get("stop_statuses", {}).values())
+            if not (start_ok and stop_ok):
+                raise RuntimeError(f"XProf capture failed: {rec}")
 
 
 if __name__ == "__main__":
