@@ -1,14 +1,17 @@
+import threading
 import unittest
 
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from mooncake import pg
 
 from pg_test_utils import (
     MooncakePGCPUBackendTestCase,
     MooncakePGCUDABackendTestCase,
     MooncakePGMUSABackendTestCase,
     MooncakePGWorkerContext,
+    wait_until,
 )
 from transfer_fault_injection import TransferFault, preload_transfer_fault
 
@@ -277,6 +280,82 @@ def _collective_payload(
     raise ValueError(f"unsupported collective case_name: {case_name}")
 
 
+def _allreduce_boundaries_worker(ctx: MooncakePGWorkerContext) -> None:
+    ctx.init_group()
+    cases = 0
+    for dtype in (
+        torch.float32,
+        torch.float16,
+        torch.bfloat16,
+        torch.int32,
+        torch.int64,
+    ):
+        for count in (0, 1, 3, 17, 2049, 65539):
+            # Offset by one element to exercise unaligned packs and guard both
+            # ends, including empty owner shards and nonuniform channel tails.
+            storage = torch.full((count + 2,), -7, dtype=dtype, device=ctx.device)
+            tensor = storage[1:-1]
+            base = (torch.arange(count, device=ctx.device) % 3 + 1).to(dtype)
+            for op in (
+                dist.ReduceOp.SUM,
+                dist.ReduceOp.PRODUCT,
+                dist.ReduceOp.MIN,
+                dist.ReduceOp.MAX,
+            ):
+                if op == dist.ReduceOp.PRODUCT:
+                    tensor.fill_(2)
+                    expected = torch.full_like(base, 2**ctx.world_size)
+                else:
+                    tensor.copy_(base + ctx.rank)
+                    if op == dist.ReduceOp.SUM:
+                        expected = (
+                            base * ctx.world_size
+                            + ctx.world_size * (ctx.world_size - 1) // 2
+                        )
+                    elif op == dist.ReduceOp.MIN:
+                        expected = base
+                    else:
+                        expected = base + ctx.world_size - 1
+                dist.all_reduce(tensor, op=op)
+                assert torch.equal(tensor, expected), (dtype, count, op, ctx.rank)
+                assert storage[0].item() == storage[-1].item() == -7
+                cases += 1
+
+    # Cross a complete 32-channel tile at 2/8 ranks with the default workspace.
+    large = torch.empty((1 << 22) + 3, device=ctx.device)
+    for _ in range(3):
+        large.fill_(ctx.rank + 1)
+        dist.all_reduce(large)
+        assert bool(torch.all(large == ctx.world_size * (ctx.world_size + 1) // 2))
+    ctx.record_result({"cases": cases})
+
+
+def _allreduce_graph_replay_worker(ctx: MooncakePGWorkerContext) -> None:
+    ctx.init_group()
+    tensor = torch.full((131073,), ctx.rank + 1, device=ctx.device)
+    dist.all_reduce(tensor)
+    torch.cuda.synchronize(ctx.device)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        tensor.fill_(ctx.rank + 1)
+        dist.all_reduce(tensor)
+    expected = ctx.world_size * (ctx.world_size + 1) // 2
+    for iteration in range(12):
+        # Interleave different launch/channel sizes with replay on the same
+        # communicator so protocol progress cannot be captured as constants.
+        graph.replay()
+        other = torch.full(
+            (1 if iteration % 2 else 8193,), ctx.rank + 1, device=ctx.device
+        )
+        dist.all_reduce(other)
+        torch.cuda.synchronize(ctx.device)
+        assert bool(torch.all(tensor == expected))
+        assert bool(torch.all(other == expected))
+    graph.reset()
+    torch.cuda.synchronize(ctx.device)
+    ctx.record_result({"replays": 12})
+
+
 def _collective_worker(
     ctx: MooncakePGWorkerContext,
     case_name: str,
@@ -353,6 +432,97 @@ def _slow_finisher_of_a_half_worker(
     elif not rank_one_passed.wait(timeout=30.0):
         raise TimeoutError("rank 1 did not pass the barrier")
     ctx.record_result({"value": int(tensor[0].cpu().item())})
+
+
+def _cpu_work_post_release_worker(ctx: MooncakePGWorkerContext) -> None:
+    dev, exp = ctx.init_group(), sum(range(1, ctx.world_size + 1))
+    view = torch.full((2, 2), ctx.rank + 1, dtype=torch.int32, device=dev)[:, 0]
+    w1 = dist.all_reduce(view, async_op=True)
+    assert w1.wait() and w1.is_completed() and w1.wait() and pg.get_local_success(w1)
+    assert pg.get_failed_ranks_hint(w1).cpu().tolist() == [0] * ctx.world_size
+    assert view.tolist() == [exp, exp]
+
+    t = torch.tensor([ctx.rank + 1], dtype=torch.int32, device=dev)
+    w2 = dist.all_reduce(t, async_op=True)
+    wait_until(w2.is_completed, timeout_s=10.0, poll_interval_s=0.001)
+    assert w2.is_completed() and w2.wait() and pg.get_local_success(w2)
+    assert int(t.item()) == exp
+
+    view3 = torch.full((2, 2), ctx.rank + 1, dtype=torch.int32, device=dev)[:, 0]
+    w3 = dist.all_reduce(view3, async_op=True)
+    barrier, results, errs = threading.Barrier(4), [], []
+
+    def _poll() -> None:
+        try:
+            barrier.wait(timeout=10.0)
+            results.append((w3.wait(), w3.is_completed()))
+        except BaseException as exc:
+            errs.append(exc)
+
+    threads = [threading.Thread(target=_poll) for _ in range(4)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=10.0)
+    assert not errs and results == [(True, True)] * 4 and view3.tolist() == [exp, exp]
+    ctx.record_result({"value": exp})
+
+
+def _cuda_work_release_and_cross_stream_reuse_worker(ctx: MooncakePGWorkerContext):
+    dev = ctx.init_group()
+    dist.all_reduce(torch.ones((64,), dtype=torch.float32, device=dev))
+    torch.cuda.synchronize(dev)
+    exp = float(ctx.world_size * (ctx.world_size + 1) // 2)
+
+    base = torch.cuda.memory_allocated(dev)
+    t = torch.full((4 << 20,), float(ctx.rank + 1), device=dev)
+    nbytes = t.numel() * t.element_size()
+    work = dist.all_reduce(t, async_op=True)
+    work.wait()
+    torch.cuda.synchronize(dev)
+    assert float(t[0].item()) == exp
+    del t
+    torch.cuda.synchronize(dev)
+    torch.cuda.empty_cache()
+    live = torch.cuda.memory_allocated(dev) - base
+    assert live < nbytes // 2 and work.is_completed()
+
+    s_comm, s_comp, numel = torch.cuda.Stream(dev), torch.cuda.Stream(dev), 2 << 20
+    for _ in range(5):
+        with torch.cuda.stream(s_comm):
+            buf = torch.full((numel,), float(ctx.rank + 1), device=dev)
+            w = dist.all_reduce(buf, async_op=True)
+        with torch.cuda.stream(s_comp):
+            w.wait()
+            out = buf + 1.0
+        del buf
+        with torch.cuda.stream(s_comm):
+            del_buf = torch.full((numel,), -999.0, device=dev)
+            del del_buf
+        s_comp.synchronize()
+        s_comm.synchronize()
+        assert torch.equal(out, torch.full_like(out, exp + 1.0))
+
+    c_buf = torch.full((1 << 16,), float(ctx.rank + 1), device=dev)
+    w_conc = dist.all_reduce(c_buf, async_op=True)
+    barrier, c_res, c_errs = threading.Barrier(4), [], []
+
+    def _cuda_wait() -> None:
+        try:
+            torch.cuda.set_device(dev)
+            barrier.wait(timeout=10.0)
+            c_res.append(w_conc.wait())
+        except BaseException as exc:
+            c_errs.append(exc)
+
+    threads = [threading.Thread(target=_cuda_wait) for _ in range(4)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=10.0)
+    torch.cuda.synchronize(dev)
+    assert not c_errs and c_res == [True] * 4 and float(c_buf[0].item()) == exp
+    ctx.record_result({"live_after_del": live})
 
 
 class _CollectiveTestMixin:
@@ -466,6 +636,10 @@ class _CollectiveTestMixin:
 class TestMooncakePGCollectivesCPU(_CollectiveTestMixin, MooncakePGCPUBackendTestCase):
     world_size = 4
 
+    def test_cpu_work_post_release_queries(self) -> None:
+        rows = self.spawn_backend_and_collect(_cpu_work_post_release_worker)
+        self.assert_all_ok(rows)
+
 
 class TestMooncakePGCollectivesCUDA(
     _CollectiveTestMixin, MooncakePGCUDABackendTestCase
@@ -485,6 +659,18 @@ class TestMooncakePGCollectivesCUDA(
         for row in rows:
             self.assertEqual(row["value"], 3)
 
+    def test_allreduce_unaligned_tails_and_slot_reuse(self) -> None:
+        rows = self.spawn_backend_and_collect(_allreduce_boundaries_worker)
+        self.assert_all_ok(rows)
+        for row in rows:
+            self.assertEqual(row["cases"], 120)
+
+    def test_allreduce_graph_replay_with_changing_sizes(self) -> None:
+        rows = self.spawn_backend_and_collect(_allreduce_graph_replay_worker)
+        self.assert_all_ok(rows)
+        for row in rows:
+            self.assertEqual(row["replays"], 12)
+
     def test_async_ops_on_independent_streams(self) -> None:
         spawn_ctx = mp.get_context("spawn")
         allow_rank_one_to_start = spawn_ctx.Event()
@@ -500,6 +686,13 @@ class TestMooncakePGCollectivesCUDA(
         self.assertTrue(
             rank_one["rank_zero_submitted_both"],
             "rank 0 blocked before submitting both async operations",
+        )
+
+    def test_cuda_work_release_and_cross_stream_reuse(self) -> None:
+        self.assert_all_ok(
+            self.spawn_backend_and_collect(
+                _cuda_work_release_and_cross_stream_reuse_worker
+            )
         )
 
 
