@@ -1,0 +1,143 @@
+{
+  "protocol": "hp_tcp",
+  "connections": 16,
+  "log_level": "info",
+  "warmup": 2,
+  "iters": 10,
+  "layers": 32,
+  "scattered_sizes": ["64K", "256K", "512K"],
+  "scattered_concurrencies": [1, 10],
+  "large_specs": ["64M:1", "64M:10", "256M:1"],
+  "directions": ["write", "read"],
+  "points": [
+    {
+      "name": "baseline_default_r1",
+      "staging": {}
+    },
+    {
+      "name": "baseline_explicit_r1",
+      "staging": {
+        "chunk_size": 4194304,
+        "chunk_count": 256,
+        "worker_count": 32,
+        "max_buffers_per_task": 16
+      }
+    },
+    {
+      "name": "s1_buf512K_cap4",
+      "staging": {
+        "chunk_size": 524288,
+        "chunk_count": 512,
+        "worker_count": 16,
+        "max_buffers_per_task": 4
+      }
+    },
+    {
+      "name": "s1_buf512K_cap8",
+      "staging": {
+        "chunk_size": 524288,
+        "chunk_count": 512,
+        "worker_count": 16,
+        "max_buffers_per_task": 8
+      }
+    },
+    {
+      "name": "s1_buf512K_cap16",
+      "staging": {
+        "chunk_size": 524288,
+        "chunk_count": 512,
+        "worker_count": 16,
+        "max_buffers_per_task": 16
+      }
+    },
+    {
+      "name": "s1_buf1M_cap4",
+      "staging": {
+        "chunk_size": 1048576,
+        "chunk_count": 256,
+        "worker_count": 16,
+        "max_buffers_per_task": 4
+      }
+    },
+    {
+      "name": "s1_buf1M_cap8",
+      "staging": {
+        "chunk_size": 1048576,
+        "chunk_count": 256,
+        "worker_count": 16,
+        "max_buffers_per_task": 8
+      }
+    },
+    {
+      "name": "s1_buf1M_cap16",
+      "staging": {
+        "chunk_size": 1048576,
+        "chunk_count": 256,
+        "worker_count": 16,
+        "max_buffers_per_task": 16
+      }
+    },
+    {
+      "name": "baseline_default_r2",
+      "staging": {}
+    },
+    {
+      "name": "s1_buf2M_cap4",
+      "staging": {
+        "chunk_size": 2097152,
+        "chunk_count": 128,
+        "worker_count": 16,
+        "max_buffers_per_task": 4
+      }
+    },
+    {
+      "name": "s1_buf2M_cap8",
+      "staging": {
+        "chunk_size": 2097152,
+        "chunk_count": 128,
+        "worker_count": 16,
+        "max_buffers_per_task": 8
+      }
+    },
+    {
+      "name": "s1_buf2M_cap16",
+      "staging": {
+        "chunk_size": 2097152,
+        "chunk_count": 128,
+        "worker_count": 16,
+        "max_buffers_per_task": 16
+      }
+    },
+    {
+      "name": "s1_buf4M_cap4",
+      "staging": {
+        "chunk_size": 4194304,
+        "chunk_count": 64,
+        "worker_count": 16,
+        "max_buffers_per_task": 4
+      }
+    },
+    {
+      "name": "s1_buf4M_cap8",
+      "staging": {
+        "chunk_size": 4194304,
+        "chunk_count": 64,
+        "worker_count": 16,
+        "max_buffers_per_task": 8
+      }
+    },
+    {
+      "name": "s1_buf4M_cap16",
+      "staging": {
+        "chunk_size": 4194304,
+        "chunk_count": 64,
+        "worker_count": 16,
+        "max_buffers_per_task": 16
+      }
+    },
+    {
+      "name": "baseline_default_r3",
+      "staging": {}
+    }
+  ]
+}

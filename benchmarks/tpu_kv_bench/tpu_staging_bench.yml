@@ -1,0 +1,198 @@
+# CDK recipe: Multi-host TPU DCN ProxyManager staging sweep benchmark across
+# two separate single-host tpu7x pods (2x2x1, 4 chips each). The target pod
+# listens on a control port and the initiator pod connects over DCN, runs
+# single-config or multi-config staging sweeps over hp_tcp (16 connections),
+# and verifies destination HBM bytes.
+#
+# run_tpu_staging_bench.sh (next to this file) copies this recipe to
+# ~/cloud-devkit/recipes/experimental/mooncake-tpu-staging-bench/values.yml on
+# the CDK VM, registers it, and maps a self-contained bundle (python3.12, jax,
+# libtpu, mooncake from SITE/VENV, tpu-sync, shared libraries, the benchmark,
+# and optional sweep_spec.json) into both pods at /opt/mooncake-bench.
+#
+# Variables:
+#   BENCH_ARGS        Extra CLI arguments appended to initiator invocation.
+#   USE_SWEEP_SPEC    Non-empty ("1") to pass --sweep-spec $B/sweep_spec.json.
+#   MC_TENT_CONF_B64  Optional base64-encoded MC_TENT_CONF JSON injected on BOTH pods.
+#   MC_TENT_CONF_JSON Optional raw MC_TENT_CONF JSON injected on BOTH pods.
+#   GLOG_MINLOGLEVEL  glog minimum severity (default "0" for INFO logs).
+#   PORT              Control port on target pod (default "5555").
+#   CPU               CPU request/limit per pod (default "64").
+#   MEMORY            Memory request/limit per pod (default "256Gi").
+apiVersion: jobset.x-k8s.io/v1alpha2
+kind: JobSet
+metadata:
+  name: mooncake-tpu-staging-bench
+spec:
+  # The initiator drives the sweep; the target exits cleanly when told to stop.
+  successPolicy:
+    operator: All
+    targetReplicatedJobs:
+      - initiator
+  network:
+    enableDNSHostnames: true
+  replicatedJobs:
+  - name: target
+    replicas: 1
+    template:
+      spec:
+        parallelism: 1
+        completions: 1
+        backoffLimit: 0
+        template:
+          spec:
+            nodeSelector:
+              cloud.google.com/gke-tpu-accelerator: "tpu7x"
+              cloud.google.com/gke-tpu-topology: "2x2x1"
+            volumes:
+            - name: dshm
+              emptyDir:
+                medium: Memory
+                sizeLimit: 64Gi
+            containers:
+            - name: target
+              image: ubuntu:22.04
+              securityContext:
+                privileged: true
+              volumeMounts:
+              - name: dshm
+                mountPath: /dev/shm
+              env:
+              # A second TPU job in the JobSet makes GKE's webhook announce a
+              # multi-slice run, and libtpu aborts (cdk.common.megascaleOff).
+              - {name: MEGASCALE_NUM_SLICES, value: ""}
+              - {name: MEGASCALE_SLICE_ID, value: ""}
+              - {name: MEGASCALE_PORT, value: ""}
+              - {name: MEGASCALE_COORDINATOR_ADDRESS, value: ""}
+              command: ["/bin/bash", "-c"]
+              args:
+              - |
+                set -euo pipefail
+                unset MEGASCALE_NUM_SLICES MEGASCALE_SLICE_ID MEGASCALE_PORT MEGASCALE_COORDINATOR_ADDRESS
+                B=/opt/mooncake-bench
+                export PYTHONHOME=$B/python
+                export PYTHONPATH=$B/site-packages:$B/tpu-sync
+                export LD_LIBRARY_PATH=$B/lib:$B/site-packages/mooncake
+                export PATH=$B/python/bin:$PATH
+                export PYTHONUNBUFFERED=1
+                export GLOG_logtostderr=1
+                export GLOG_minloglevel={{ .GLOG_MINLOGLEVEL | default "0" }}
+                export MC_USE_TENT=1
+                export TPU_VISIBLE_CHIPS=0,1,2,3
+                export TPU_CHIPS_PER_PROCESS_BOUNDS=2,2,1
+                export TPU_PROCESS_BOUNDS=1,1,1
+                export ALLOW_MULTIPLE_LIBTPU_LOAD=true
+                MC_TENT_CONF_B64="{{ .MC_TENT_CONF_B64 | default "" }}"
+                if [[ -n "$MC_TENT_CONF_B64" ]]; then
+                  printf '%s' "$MC_TENT_CONF_B64" | base64 -d > /tmp/mc_tent_conf.json
+                  export MC_TENT_CONF=/tmp/mc_tent_conf.json
+                elif [[ -n '{{ .MC_TENT_CONF_JSON | default "" }}' ]]; then
+                  printf '%s\n' '{{ .MC_TENT_CONF_JSON | default "" }}' > /tmp/mc_tent_conf.json
+                  export MC_TENT_CONF=/tmp/mc_tent_conf.json
+                fi
+                OUT=${CDK_OUTPUT_DIR:-/tmp/tpu_staging_bench}
+                mkdir -p "$OUT"
+                {
+                  echo "=== role=target host=$(hostname) ips=$(hostname -I 2>/dev/null || true) ==="
+                  cat "$B/BUNDLE_INFO"
+                  "$B/python/bin/python3.12" "$B/tpu_staging_bench.py" \
+                    --role target \
+                    --listen-port {{ .PORT | default "5555" }}
+                } 2>&1 | tee "$OUT/target.log"
+              resources:
+                limits:
+                  cpu: "{{ .CPU | default "64" }}"
+                  memory: "{{ .MEMORY | default "256Gi" }}"
+                  google.com/tpu: 4
+                requests:
+                  cpu: "{{ .CPU | default "64" }}"
+                  memory: "{{ .MEMORY | default "256Gi" }}"
+                  google.com/tpu: 4
+            restartPolicy: Never
+
+  - name: initiator
+    replicas: 1
+    template:
+      spec:
+        parallelism: 1
+        completions: 1
+        backoffLimit: 0
+        template:
+          spec:
+            nodeSelector:
+              cloud.google.com/gke-tpu-accelerator: "tpu7x"
+              cloud.google.com/gke-tpu-topology: "2x2x1"
+            volumes:
+            - name: dshm
+              emptyDir:
+                medium: Memory
+                sizeLimit: 64Gi
+            containers:
+            - name: initiator
+              image: ubuntu:22.04
+              securityContext:
+                privileged: true
+              volumeMounts:
+              - name: dshm
+                mountPath: /dev/shm
+              env:
+              - name: JS_NAME
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.labels['jobset.sigs.k8s.io/jobset-name']
+              - {name: MEGASCALE_NUM_SLICES, value: ""}
+              - {name: MEGASCALE_SLICE_ID, value: ""}
+              - {name: MEGASCALE_PORT, value: ""}
+              - {name: MEGASCALE_COORDINATOR_ADDRESS, value: ""}
+              command: ["/bin/bash", "-c"]
+              args:
+              - |
+                set -euo pipefail
+                unset MEGASCALE_NUM_SLICES MEGASCALE_SLICE_ID MEGASCALE_PORT MEGASCALE_COORDINATOR_ADDRESS
+                B=/opt/mooncake-bench
+                export PYTHONHOME=$B/python
+                export PYTHONPATH=$B/site-packages:$B/tpu-sync
+                export LD_LIBRARY_PATH=$B/lib:$B/site-packages/mooncake
+                export PATH=$B/python/bin:$PATH
+                export PYTHONUNBUFFERED=1
+                export GLOG_logtostderr=1
+                export GLOG_minloglevel={{ .GLOG_MINLOGLEVEL | default "0" }}
+                export MC_USE_TENT=1
+                export TPU_VISIBLE_CHIPS=0,1,2,3
+                export TPU_CHIPS_PER_PROCESS_BOUNDS=2,2,1
+                export TPU_PROCESS_BOUNDS=1,1,1
+                export ALLOW_MULTIPLE_LIBTPU_LOAD=true
+                MC_TENT_CONF_B64="{{ .MC_TENT_CONF_B64 | default "" }}"
+                if [[ -n "$MC_TENT_CONF_B64" ]]; then
+                  printf '%s' "$MC_TENT_CONF_B64" | base64 -d > /tmp/mc_tent_conf.json
+                  export MC_TENT_CONF=/tmp/mc_tent_conf.json
+                elif [[ -n '{{ .MC_TENT_CONF_JSON | default "" }}' ]]; then
+                  printf '%s\n' '{{ .MC_TENT_CONF_JSON | default "" }}' > /tmp/mc_tent_conf.json
+                  export MC_TENT_CONF=/tmp/mc_tent_conf.json
+                fi
+                OUT=${CDK_OUTPUT_DIR:-/tmp/tpu_staging_bench}
+                mkdir -p "$OUT"
+                SWEEP_ARGS=()
+                if [[ -n "{{ .USE_SWEEP_SPEC | default "" }}" ]]; then
+                  SWEEP_ARGS=(--sweep-spec "$B/sweep_spec.json")
+                fi
+                {
+                  echo "=== role=initiator host=$(hostname) ips=$(hostname -I 2>/dev/null || true) ==="
+                  cat "$B/BUNDLE_INFO"
+                  "$B/python/bin/python3.12" "$B/tpu_staging_bench.py" \
+                    --role initiator \
+                    --target "${JS_NAME}-target-0-0.${JS_NAME}:{{ .PORT | default "5555" }}" \
+                    --json-out "$OUT/results.json" \
+                    ${SWEEP_ARGS[@]+"${SWEEP_ARGS[@]}"} \
+                    {{ .BENCH_ARGS | default "--protocol hp_tcp --connections 16" }}
+                } 2>&1 | tee "$OUT/initiator.log"
+              resources:
+                limits:
+                  cpu: "{{ .CPU | default "64" }}"
+                  memory: "{{ .MEMORY | default "256Gi" }}"
+                  google.com/tpu: 4
+                requests:
+                  cpu: "{{ .CPU | default "64" }}"
+                  memory: "{{ .MEMORY | default "256Gi" }}"
+                  google.com/tpu: 4
+            restartPolicy: Never

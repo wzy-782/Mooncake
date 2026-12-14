@@ -1,0 +1,224 @@
+{
+  "protocol": "hp_tcp",
+  "connections": 16,
+  "log_level": "info",
+  "warmup": 2,
+  "iters": 10,
+  "layers": 32,
+  "scattered_sizes": ["64K", "256K", "512K"],
+  "scattered_concurrencies": [1, 10],
+  "large_specs": ["64M:1", "64M:10", "256M:1"],
+  "directions": ["write", "read"],
+  "points": [
+    {
+      "name": "baseline_default_r1",
+      "staging": {}
+    },
+    {
+      "name": "s2_w4_p128M",
+      "staging": {
+        "chunk_size": 2097152,
+        "chunk_count": 64,
+        "worker_count": 4,
+        "max_buffers_per_task": 16
+      }
+    },
+    {
+      "name": "s2_w4_p256M",
+      "staging": {
+        "chunk_size": 2097152,
+        "chunk_count": 128,
+        "worker_count": 4,
+        "max_buffers_per_task": 16
+      }
+    },
+    {
+      "name": "s2_w4_p512M",
+      "staging": {
+        "chunk_size": 2097152,
+        "chunk_count": 256,
+        "worker_count": 4,
+        "max_buffers_per_task": 16
+      }
+    },
+    {
+      "name": "s2_w4_p1G",
+      "staging": {
+        "chunk_size": 2097152,
+        "chunk_count": 512,
+        "worker_count": 4,
+        "max_buffers_per_task": 16
+      }
+    },
+    {
+      "name": "s2_w8_p128M",
+      "staging": {
+        "chunk_size": 2097152,
+        "chunk_count": 64,
+        "worker_count": 8,
+        "max_buffers_per_task": 16
+      }
+    },
+    {
+      "name": "s2_w8_p256M",
+      "staging": {
+        "chunk_size": 2097152,
+        "chunk_count": 128,
+        "worker_count": 8,
+        "max_buffers_per_task": 16
+      }
+    },
+    {
+      "name": "s2_w8_p512M",
+      "staging": {
+        "chunk_size": 2097152,
+        "chunk_count": 256,
+        "worker_count": 8,
+        "max_buffers_per_task": 16
+      }
+    },
+    {
+      "name": "s2_w8_p1G",
+      "staging": {
+        "chunk_size": 2097152,
+        "chunk_count": 512,
+        "worker_count": 8,
+        "max_buffers_per_task": 16
+      }
+    },
+    {
+      "name": "baseline_default_r2",
+      "staging": {}
+    },
+    {
+      "name": "s2_w16_p128M",
+      "staging": {
+        "chunk_size": 2097152,
+        "chunk_count": 64,
+        "worker_count": 16,
+        "max_buffers_per_task": 16
+      }
+    },
+    {
+      "name": "s2_w16_p256M",
+      "staging": {
+        "chunk_size": 2097152,
+        "chunk_count": 128,
+        "worker_count": 16,
+        "max_buffers_per_task": 16
+      }
+    },
+    {
+      "name": "s2_w16_p512M",
+      "staging": {
+        "chunk_size": 2097152,
+        "chunk_count": 256,
+        "worker_count": 16,
+        "max_buffers_per_task": 16
+      }
+    },
+    {
+      "name": "s2_w16_p1G",
+      "staging": {
+        "chunk_size": 2097152,
+        "chunk_count": 512,
+        "worker_count": 16,
+        "max_buffers_per_task": 16
+      }
+    },
+    {
+      "name": "s2_w32_p128M",
+      "staging": {
+        "chunk_size": 2097152,
+        "chunk_count": 64,
+        "worker_count": 32,
+        "max_buffers_per_task": 16
+      }
+    },
+    {
+      "name": "s2_w32_p256M",
+      "staging": {
+        "chunk_size": 2097152,
+        "chunk_count": 128,
+        "worker_count": 32,
+        "max_buffers_per_task": 16
+      }
+    },
+    {
+      "name": "s2_w32_p512M",
+      "staging": {
+        "chunk_size": 2097152,
+        "chunk_count": 256,
+        "worker_count": 32,
+        "max_buffers_per_task": 16
+      }
+    },
+    {
+      "name": "s2_w32_p1G",
+      "staging": {
+        "chunk_size": 2097152,
+        "chunk_count": 512,
+        "worker_count": 32,
+        "max_buffers_per_task": 16
+      }
+    },
+    {
+      "name": "bonus_4M_cap8_w32_p256M",
+      "staging": {
+        "chunk_size": 4194304,
+        "chunk_count": 64,
+        "worker_count": 32,
+        "max_buffers_per_task": 8
+      }
+    },
+    {
+      "name": "bonus_4M_cap8_w32_p512M",
+      "staging": {
+        "chunk_size": 4194304,
+        "chunk_count": 128,
+        "worker_count": 32,
+        "max_buffers_per_task": 8
+      }
+    },
+    {
+      "name": "bonus_2M_cap16_w64_p256M",
+      "staging": {
+        "chunk_size": 2097152,
+        "chunk_count": 128,
+        "worker_count": 64,
+        "max_buffers_per_task": 16
+      }
+    },
+    {
+      "name": "bonus_2M_cap16_w64_p512M",
+      "staging": {
+        "chunk_size": 2097152,
+        "chunk_count": 256,
+        "worker_count": 64,
+        "max_buffers_per_task": 16
+      }
+    },
+    {
+      "name": "s2_w32_p256M_r2",
+      "staging": {
+        "chunk_size": 2097152,
+        "chunk_count": 128,
+        "worker_count": 32,
+        "max_buffers_per_task": 16
+      }
+    },
+    {
+      "name": "s2_w32_p512M_r2",
+      "staging": {
+        "chunk_size": 2097152,
+        "chunk_count": 256,
+        "worker_count": 32,
+        "max_buffers_per_task": 16
+      }
+    },
+    {
+      "name": "baseline_default_r3",
+      "staging": {}
+    }
+  ]
+}

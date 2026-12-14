@@ -1,0 +1,27 @@
+{
+  "protocol": "hp_tcp",
+  "connections": 16,
+  "log_level": "info",
+  "warmup": 2,
+  "iters": 4,
+  "layers": 32,
+  "scattered_sizes": ["64K", "256K", "512K"],
+  "scattered_concurrencies": [1, 10],
+  "large_specs": ["64M:1", "64M:10", "256M:1"],
+  "directions": ["write", "read"],
+  "points": [
+    {
+      "name": "smoke_baseline_default",
+      "staging": {}
+    },
+    {
+      "name": "smoke_override_1M_cap8_w16",
+      "staging": {
+        "chunk_size": 1048576,
+        "chunk_count": 256,
+        "worker_count": 16,
+        "max_buffers_per_task": 8
+      }
+    }
+  ]
+}
