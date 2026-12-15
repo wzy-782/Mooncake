@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 import http.client
 import json
 import math
@@ -168,6 +168,93 @@ def gen_shared_prefix_offload(
             )
         )
     return reqs
+
+
+def gen_shared_prefix_offload_sweep(
+    *,
+    num_prefixes: int = 8,
+    prefix_tokens: int = 8192,
+    suffix_tokens: int = 128,
+    output_tokens: int = 128,
+    main_prompts_per_qps: int = 80,
+    qps_values: Sequence[float] = (1.0, 2.0, 4.0),
+    warmup_qps: Optional[float] = None,
+    seed: int = 42,
+    prefix_order: str = "uniform_random",
+) -> Tuple[List[ServeRequest], List[Tuple[float, List[ServeRequest]]]]:
+    """Build ONE shared warmup pass plus multiple QPS sweep points over the same prefix pool.
+
+    Each QPS operating point draws from the same `num_prefixes` prefixes with
+    unique suffixes (preventing accidental cross-point suffix caching) so a
+    single job can map the QPS saturation knee without cold-reloading the model.
+    """
+    if prefix_order not in ("cyclic", "uniform_random"):
+        raise ValueError(f"Unsupported prefix_order={prefix_order!r}")
+    if not qps_values:
+        raise ValueError("qps_values must be non-empty")
+
+    rng_warm = random.Random(seed)
+    chunk_tok = 512
+    chunks_per_prefix = max(1, prefix_tokens // chunk_tok)
+    prefixes: List[str] = []
+    for p in range(num_prefixes):
+        parts = [_make_block_text(10000 + p * 1000 + c, chunk_tok) for c in range(chunks_per_prefix)]
+        prefixes.append(" ".join(parts))
+
+    warm_order = list(range(num_prefixes))
+    if prefix_order == "uniform_random":
+        rng_warm.shuffle(warm_order)
+
+    w_rate = float(warmup_qps if warmup_qps and warmup_qps > 0 else qps_values[0])
+    warm_reqs: List[ServeRequest] = []
+    t = 0.0
+    for i in range(num_prefixes):
+        if i > 0 and w_rate > 0:
+            t += rng_warm.expovariate(w_rate)
+        p_idx = warm_order[i] if prefix_order == "uniform_random" else (i % num_prefixes)
+        suffix = _make_block_text(900000 + i, suffix_tokens)
+        warm_reqs.append(
+            ServeRequest(
+                req_id=i,
+                prompt=f"{prefixes[p_idx]} {suffix}",
+                max_tokens=output_tokens,
+                arrival_s=t,
+                approx_prompt_tokens=prefix_tokens + suffix_tokens,
+                phase="warm",
+            )
+        )
+
+    sweep_runs: List[Tuple[float, List[ServeRequest]]] = []
+    for sweep_idx, qps in enumerate(qps_values):
+        qps_f = float(qps)
+        # Fresh deterministic prefix draw per QPS point (identical across arms
+        # for the same seed) so PROMPTS_PER_QPS < NUM_PREFIXES does not collapse
+        # subsequent QPS points onto QPS #1's prefix subset; unique suffixes per point.
+        rng_p = random.Random(seed + 1009 + sweep_idx * 9973)
+        rng_t = random.Random(seed + 2003 + sweep_idx)
+        reqs: List[ServeRequest] = []
+        t = 0.0
+        for i in range(main_prompts_per_qps):
+            if i > 0 and qps_f > 0:
+                t += rng_t.expovariate(qps_f)
+            if prefix_order == "uniform_random":
+                p_idx = rng_p.randrange(num_prefixes)
+            else:
+                j = num_prefixes + sweep_idx * main_prompts_per_qps + i
+                p_idx = (j + (j // num_prefixes)) % num_prefixes
+            suffix = _make_block_text(900000 + (sweep_idx + 1) * 100000 + i, suffix_tokens)
+            reqs.append(
+                ServeRequest(
+                    req_id=i,
+                    prompt=f"{prefixes[p_idx]} {suffix}",
+                    max_tokens=output_tokens,
+                    arrival_s=t,
+                    approx_prompt_tokens=prefix_tokens + suffix_tokens,
+                    phase="main",
+                )
+            )
+        sweep_runs.append((qps_f, reqs))
+    return warm_reqs, sweep_runs
 
 
 def gen_multiturn_chat(
@@ -956,6 +1043,7 @@ def summarize_scenario(
     tpot_slo_ms: float,
     prefill_prom_delta: Optional[Dict[str, float]] = None,
     decode_prom_delta: Optional[Dict[str, float]] = None,
+    offered_qps: Optional[float] = None,
 ) -> Dict[str, Any]:
     non_warm = [r for r in results if r.phase != "warm"]
     measured = non_warm if non_warm else list(results)
@@ -966,6 +1054,31 @@ def summarize_scenario(
         print(f"[serve_bench] {label}/{scenario}: {failed} failed reqs; sample errors: {sample_errs}", flush=True)
     all_itls = [x for r in ok for x in r.itls_ms]
     slo_ok = sum(1 for r in ok if r.meets_slo)
+
+    multi_slo_goodput: Dict[str, Dict[str, Any]] = {}
+    for ttft_thr in (500, 1000, 2000):
+        met = sum(1 for r in ok if (r.ttft_ms <= ttft_thr and r.tpot_ms <= tpot_slo_ms))
+        multi_slo_goodput[f"ttft_{ttft_thr}ms"] = {
+            "ttft_slo_ms": float(ttft_thr),
+            "tpot_slo_ms": float(tpot_slo_ms),
+            "requests_met": met,
+            "goodput_ratio": round(met / len(measured), 4) if measured else 0.0,
+            "goodput_rps": round(met / elapsed_s, 3) if elapsed_s > 0 else 0.0,
+        }
+
+    per_request_latencies: List[Dict[str, Any]] = [
+        {
+            "req_id": r.req_id,
+            "ok": r.ok,
+            "ttft_ms": r.ttft_ms,
+            "tpot_ms": r.tpot_ms,
+            "itl_p99_ms": round(_pct(r.itls_ms, 99.0), 3) if r.itls_ms else 0.0,
+            "e2el_ms": r.e2el_ms,
+            "prompt_tokens": r.prompt_tokens,
+            "output_tokens": r.output_tokens,
+        }
+        for r in measured
+    ]
 
     total_in = sum(r.prompt_tokens for r in ok)
     total_out = sum(r.output_tokens for r in ok)
@@ -985,13 +1098,17 @@ def summarize_scenario(
             "tpot_slo_ms": tpot_slo_ms,
             "goodput_ratio": round(slo_ok / len(measured), 4) if measured else 0.0,
             "goodput_rps": round(slo_ok / elapsed_s, 3) if elapsed_s > 0 else 0.0,
+            "multi_slo_goodput": multi_slo_goodput,
         },
         "ttft_ms": _dist([r.ttft_ms for r in ok]),
         "tpot_ms": _dist([r.tpot_ms for r in ok]),
         "itl_ms": _dist(all_itls),
         "e2el_ms": _dist([r.e2el_ms for r in ok]),
+        "per_request_latencies": per_request_latencies,
         "server_metrics": _summarize_server_metrics(prom_delta),
     }
+    if offered_qps is not None:
+        summary["offered_qps"] = float(offered_qps)
     if prefill_prom_delta is not None:
         summary["prefill_metrics"] = _summarize_server_metrics(prefill_prom_delta)
     if decode_prom_delta is not None:
@@ -1021,6 +1138,14 @@ def format_serving_comparison(summaries: Sequence[Dict[str, Any]]) -> str:
         row("ITL p50 / p99 (ms)", lambda r: f"{r['itl_ms']['p50']:.1f}/{r['itl_ms']['p99']:.1f}")
         row("E2EL p50 / p99 (ms)", lambda r: f"{r['e2el_ms']['p50']:.1f}/{r['e2el_ms']['p99']:.1f}")
         row("Goodput (% meeting SLO)", lambda r: f"{r['slo']['goodput_ratio']*100:6.2f}%")
+        if any("multi_slo_goodput" in r.get("slo", {}) for r in runs):
+            row(
+                "Goodput 500/1k/2k ms (%)",
+                lambda r: "/".join(
+                    f"{r['slo'].get('multi_slo_goodput', {}).get(k, {}).get('goodput_ratio', 0.0)*100:.0f}"
+                    for k in ("ttft_500ms", "ttft_1000ms", "ttft_2000ms")
+                ),
+            )
         row("Throughput (req/s)", lambda r: f"{r['throughput_rps']:8.2f}")
         row("Output throughput (tok/s)", lambda r: f"{r['output_tok_per_s']:8.1f}")
         row("HBM prefix hit rate (/metrics)", lambda r: f"{r['server_metrics']['hbm_prefix_hit_rate']*100:6.2f}%")
@@ -1232,6 +1357,14 @@ async def run_self_test_mock() -> None:
         )
         print(format_serving_comparison([summary]), flush=True)
         assert summary["requests_ok"] == 9 and summary["requests_failed"] == 0, summary
+        assert len(summary["per_request_latencies"]) == 9, summary
+        assert all(
+            {"req_id", "ok", "ttft_ms", "tpot_ms", "itl_p99_ms", "e2el_ms"}.issubset(rec)
+            for rec in summary["per_request_latencies"]
+        ), summary["per_request_latencies"][:2]
+        mslo = summary["slo"]["multi_slo_goodput"]
+        assert set(mslo) == {"ttft_500ms", "ttft_1000ms", "ttft_2000ms"}, mslo
+        assert mslo["ttft_2000ms"]["goodput_ratio"] == 1.0, mslo
         assert summary["server_metrics"]["external_prefix_hit_rate"] > 0.5, summary
         assert summary["prefill_metrics"]["offload_metrics"].get(
             "vllm:prompt_tokens_cached_by_source_total[source=host]", 0
@@ -1239,6 +1372,75 @@ async def run_self_test_mock() -> None:
         assert prof_meta.get("started") and prof_meta.get("stopped"), prof_meta
         assert [ev[0] for ev in profile_events] == ["/start_profile", "/stop_profile"], profile_events
         assert profile_events[0][1] >= 30, f"expected start_profile after 3 warm reqs: {profile_events}"
+
+        # Verify shared_prefix_offload single-warmup QPS sweep helper + execution.
+        warm_s, sweep_s = gen_shared_prefix_offload_sweep(
+            num_prefixes=3, prefix_tokens=512, suffix_tokens=32, output_tokens=4,
+            main_prompts_per_qps=4, qps_values=(20.0, 40.0), seed=11, prefix_order="uniform_random",
+        )
+        assert len(warm_s) == 3 and all(r.phase == "warm" for r in warm_s)
+        assert len(sweep_s) == 2 and all(len(reqs_q) == 4 for _, reqs_q in sweep_s)
+        assert sweep_s[0][1][0].prompt != sweep_s[1][1][0].prompt
+
+        # Verify per-QPS uniform_random sweep draws are deterministic across
+        # repeated calls (arm parity) while sampling fresh distinct subsets
+        # across sweep_idx=0,1,2 covering the full num_prefixes working set.
+        w_a, sw_a = gen_shared_prefix_offload_sweep(
+            num_prefixes=24, prefix_tokens=512, suffix_tokens=32, output_tokens=4,
+            main_prompts_per_qps=16, qps_values=(1.0, 2.0, 3.0), seed=42,
+            prefix_order="uniform_random",
+        )
+        w_b, sw_b = gen_shared_prefix_offload_sweep(
+            num_prefixes=24, prefix_tokens=512, suffix_tokens=32, output_tokens=4,
+            main_prompts_per_qps=16, qps_values=(1.0, 2.0, 3.0), seed=42,
+            prefix_order="uniform_random",
+        )
+        assert [r.prompt for r in w_a] == [r.prompt for r in w_b]
+        for idx in range(3):
+            assert [r.prompt for r in sw_a[idx][1]] == [r.prompt for r in sw_b[idx][1]]
+            assert [r.arrival_s for r in sw_a[idx][1]] == [r.arrival_s for r in sw_b[idx][1]]
+        pool_prefixes = {r.prompt[:128] for r in w_a}
+        assert len(pool_prefixes) == 24
+        seq0 = [r.prompt[:128] for r in sw_a[0][1]]
+        seq1 = [r.prompt[:128] for r in sw_a[1][1]]
+        seq2 = [r.prompt[:128] for r in sw_a[2][1]]
+        assert seq0 != seq1 and seq1 != seq2 and seq0 != seq2
+        union_prefixes = set(seq0) | set(seq1) | set(seq2)
+        assert union_prefixes <= pool_prefixes
+        assert len(union_prefixes) > len(set(seq0)), (
+            f"sweep points collapsed to QPS #0 subset: {len(union_prefixes)} vs {len(set(seq0))}"
+        )
+        assert len(union_prefixes) >= 18, (
+            f"expected broad coverage of 24-prefix pool across 3 QPS points, got {len(union_prefixes)}"
+        )
+        w_res, _ = await run_scenario(
+            endpoint=ep, model="mock-model", requests=warm_s,
+            max_concurrency=3, ttft_slo_ms=500.0, tpot_slo_ms=50.0,
+        )
+        assert all(r.ok for r in w_res)
+        for qps_val, q_reqs in sweep_s:
+            q_res, q_dt = await run_scenario(
+                endpoint=ep, model="mock-model", requests=q_reqs,
+                max_concurrency=4, ttft_slo_ms=500.0, tpot_slo_ms=50.0,
+            )
+            q_sum = summarize_scenario(
+                label="mock_mooncake", scenario=f"shared_prefix_offload_qps_{qps_val:g}",
+                results=q_res, elapsed_s=q_dt, prom_delta=delta,
+                ttft_slo_ms=500.0, tpot_slo_ms=50.0, offered_qps=qps_val,
+            )
+            assert q_sum["requests_ok"] == 4 and q_sum["offered_qps"] == qps_val
+
+        # Verify FAST'25 replay helper against a synthetic JSONL trace.
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as tf:
+            tf.write(json.dumps({"timestamp": 0, "input_length": 1024, "output_length": 4, "hash_ids": [0, 1]}) + "\n")
+            tf.write(json.dumps({"timestamp": 1, "input_length": 1024, "output_length": 4, "hash_ids": [0, 1]}) + "\n")
+            trace_tmp = tf.name
+        try:
+            f25 = gen_fast25_replay(trace_tmp, max_prompts=2, max_blocks=4, max_output_tokens=16, request_rate=20.0)
+            assert len(f25) == 2 and f25[0].prompt == f25[1].prompt
+        finally:
+            os.unlink(trace_tmp)
         print("[serve_bench] mock self-test PASSED", flush=True)
     finally:
         server.close()
@@ -1294,7 +1496,19 @@ def main() -> None:
     p.add_argument("--suffix-tokens", type=int, default=128)
     p.add_argument("--output-tokens", type=int, default=128)
     p.add_argument("--qps", type=float, default=2.0)
-    p.add_argument("--qps-sweep", default="1,2,4")
+    p.add_argument(
+        "--qps-sweep",
+        default="",
+        help="Optional comma-separated QPS operating points for shared_prefix_offload "
+        "(single warmup + multi-QPS sweep) or disagg_slo_sweep (defaults to 1,2,4 for disagg_slo_sweep)",
+    )
+    p.add_argument(
+        "--prompts-per-qps",
+        type=int,
+        default=0,
+        help="Explicit main-phase prompt count per QPS operating point when --qps-sweep is set "
+        "(0 = derive max(1, num_prompts - num_prefixes) if num_prompts > num_prefixes else num_prompts)",
+    )
     p.add_argument("--max-concurrency", type=int, default=16)
     p.add_argument("--ttft-slo-ms", type=float, default=2000.0)
     p.add_argument("--tpot-slo-ms", type=float, default=50.0)
@@ -1367,10 +1581,12 @@ def main() -> None:
 
     scenarios = [s.strip() for s in args.scenarios.split(",") if s.strip()]
     summaries: List[Dict[str, Any]] = []
+    warmup_summary: Optional[Dict[str, Any]] = None
 
     for scen in scenarios:
         if scen == "disagg_slo_sweep":
-            qps_values = [float(x) for x in args.qps_sweep.split(",") if x.strip()]
+            sweep_spec = args.qps_sweep.strip() or "1,2,4"
+            qps_values = [float(x) for x in sweep_spec.split(",") if x.strip()]
             for qps in qps_values:
                 scen_name = f"disagg_qps_{qps:g}"
                 reqs = gen_disagg_workload(
@@ -1414,6 +1630,112 @@ def main() -> None:
                     tpot_slo_ms=args.tpot_slo_ms,
                     prefill_prom_delta=diff_prometheus_metrics(p0, p1) if (p0 is not None and p1 is not None) else None,
                     decode_prom_delta=diff_prometheus_metrics(d0, d1) if (d0 is not None and d1 is not None) else None,
+                    offered_qps=qps,
+                )
+                if use_prof:
+                    prof_meta["scenario"] = scen_name
+                    s_item["xprof"] = prof_meta
+                    xprof_records.append(prof_meta)
+                summaries.append(s_item)
+            continue
+
+        if scen == "shared_prefix_offload" and args.qps_sweep.strip():
+            qps_values = [float(x) for x in args.qps_sweep.split(",") if x.strip()]
+            if args.prompts_per_qps > 0:
+                main_per_qps = args.prompts_per_qps
+            else:
+                main_per_qps = (
+                    args.num_prompts - args.num_prefixes
+                    if args.num_prompts > args.num_prefixes
+                    else args.num_prompts
+                )
+            warmup_qps_eff = float(args.qps if args.qps > 0 else qps_values[0])
+            warm_reqs, sweep_runs = gen_shared_prefix_offload_sweep(
+                num_prefixes=args.num_prefixes,
+                prefix_tokens=args.prefix_tokens,
+                suffix_tokens=args.suffix_tokens,
+                output_tokens=args.output_tokens,
+                main_prompts_per_qps=max(1, main_per_qps),
+                qps_values=qps_values,
+                warmup_qps=warmup_qps_eff,
+                seed=args.seed,
+                prefix_order=args.prefix_order,
+            )
+            print(
+                f"[serve_bench] QPS sweep plan ({args.label}/{scen}): "
+                f"warmup={len(warm_reqs)} prefixes @ {warmup_qps_eff:g} QPS, "
+                f"main={max(1, main_per_qps)} prompts/point across QPS={qps_values}",
+                flush=True,
+            )
+            wm0 = scrape_prometheus_metrics(metrics_eps)
+            wp0 = scrape_prometheus_metrics(prefill_eps) if prefill_eps else None
+            wd0 = scrape_prometheus_metrics(decode_eps) if decode_eps else None
+            w_res, w_dt = asyncio.run(
+                run_scenario(
+                    endpoint=args.endpoint,
+                    model=args.model,
+                    requests=warm_reqs,
+                    max_concurrency=args.max_concurrency,
+                    ttft_slo_ms=args.ttft_slo_ms,
+                    tpot_slo_ms=args.tpot_slo_ms,
+                )
+            )
+            wm1 = scrape_prometheus_metrics(metrics_eps)
+            wp1 = scrape_prometheus_metrics(prefill_eps) if prefill_eps else None
+            wd1 = scrape_prometheus_metrics(decode_eps) if decode_eps else None
+            warmup_summary = summarize_scenario(
+                label=args.label,
+                scenario=f"{scen}_warmup",
+                results=w_res,
+                elapsed_s=w_dt,
+                prom_delta=diff_prometheus_metrics(wm0, wm1),
+                ttft_slo_ms=args.ttft_slo_ms,
+                tpot_slo_ms=args.tpot_slo_ms,
+                prefill_prom_delta=diff_prometheus_metrics(wp0, wp1) if (wp0 is not None and wp1 is not None) else None,
+                decode_prom_delta=diff_prometheus_metrics(wd0, wd1) if (wd0 is not None and wd1 is not None) else None,
+                offered_qps=warmup_qps_eff,
+            )
+            for qps, q_reqs in sweep_runs:
+                scen_name = f"{scen}_qps_{qps:g}"
+                print(
+                    f"[serve_bench] running {args.label} / {scen_name} ({len(q_reqs)} prompts @ {qps:g} QPS)...",
+                    flush=True,
+                )
+                m0 = scrape_prometheus_metrics(metrics_eps)
+                p0 = scrape_prometheus_metrics(prefill_eps) if prefill_eps else None
+                d0 = scrape_prometheus_metrics(decode_eps) if decode_eps else None
+                prof_meta = {}
+                use_prof = profile_eps if (profile_eps and not profile_triggered) else ()
+                if use_prof:
+                    profile_triggered = True
+                res, dt = asyncio.run(
+                    run_scenario(
+                        endpoint=args.endpoint,
+                        model=args.model,
+                        requests=q_reqs,
+                        max_concurrency=args.max_concurrency,
+                        ttft_slo_ms=args.ttft_slo_ms,
+                        tpot_slo_ms=args.tpot_slo_ms,
+                        profile_endpoints=use_prof,
+                        profile_start_delay_s=args.profile_start_delay_s,
+                        profile_duration_s=args.profile_duration_s,
+                        profile_meta_out=prof_meta if use_prof else None,
+                    )
+                )
+                m1 = scrape_prometheus_metrics(metrics_eps)
+                p1 = scrape_prometheus_metrics(prefill_eps) if prefill_eps else None
+                d1 = scrape_prometheus_metrics(decode_eps) if decode_eps else None
+                s_item = summarize_scenario(
+                    label=args.label,
+                    scenario=scen_name,
+                    results=res,
+                    elapsed_s=dt,
+                    prom_delta=diff_prometheus_metrics(m0, m1),
+                    ttft_slo_ms=args.ttft_slo_ms,
+                    tpot_slo_ms=args.tpot_slo_ms,
+                    prefill_prom_delta=diff_prometheus_metrics(p0, p1) if (p0 is not None and p1 is not None) else None,
+                    decode_prom_delta=diff_prometheus_metrics(d0, d1) if (d0 is not None and d1 is not None) else None,
+                    offered_qps=qps,
                 )
                 if use_prof:
                     prof_meta["scenario"] = scen_name
@@ -1491,6 +1813,7 @@ def main() -> None:
             tpot_slo_ms=args.tpot_slo_ms,
             prefill_prom_delta=diff_prometheus_metrics(p0, p1) if (p0 is not None and p1 is not None) else None,
             decode_prom_delta=diff_prometheus_metrics(d0, d1) if (d0 is not None and d1 is not None) else None,
+            offered_qps=args.qps,
         )
         if use_prof:
             prof_meta["scenario"] = scen
@@ -1507,6 +1830,8 @@ def main() -> None:
         "endpoint": args.endpoint,
         "summaries": summaries,
     }
+    if warmup_summary is not None:
+        out_doc["warmup"] = warmup_summary
     if coherence_result is not None:
         out_doc["coherence"] = coherence_result
     if xprof_records:
