@@ -30,18 +30,24 @@
 #
 # Environment overrides:
 #   CDK_HOST, CDK_CLUSTER, PYTHON_BIN, SITE, TPU_SYNC_SITE, VLLM_TORCHTPU,
-#   TRACE_DIR, BUNDLE, CDK_TAGS, CDK_ACK, RSYNC_BWLIMIT, BUNDLE_ONLY=1,
+#   TRACE_DIR, BUNDLE, RUNAI_WHEEL_CACHE, BUNDLE_RUNAI_WHEELS, CDK_TAGS,
+#   CDK_ACK, RSYNC_BWLIMIT, PENDING_TIMEOUT_S, ACTIVE_DEADLINE_S, BUNDLE_ONLY=1,
 #   RENDER_ONLY=1.
 set -euo pipefail
 
 CDK_HOST=${CDK_HOST:-wangziyi@10.128.0.211}
 RSYNC_BWLIMIT=${RSYNC_BWLIMIT:-1500}
+PENDING_TIMEOUT_S=${PENDING_TIMEOUT_S:-3600}
+ACTIVE_DEADLINE_S=${ACTIVE_DEADLINE_S:-7200}
 PYTHON_BIN=${PYTHON_BIN:-$HOME/.venvs/tpu-torch/bin/python}
 [[ -x $PYTHON_BIN ]] || PYTHON_BIN="$HOME/.venvs/mooncake/bin/python"
 SITE=${SITE:-/mnt/disks/vllm-data/wangziyi/mooncake-tpu-py312-site}
 TPU_SYNC_SITE=${TPU_SYNC_SITE:-$HOME/.venvs/tpu-torch/lib/python3.12/site-packages}
 VLLM_TORCHTPU=${VLLM_TORCHTPU:-$HOME/vllm-torchtpu}
 BUNDLE=${BUNDLE:-/mnt/disks/vllm-data/wangziyi/mooncake-cdk-torchtpu-overlay}
+BUNDLE_RUNAI_WHEELS=${BUNDLE_RUNAI_WHEELS:-1}
+RUNAI_WHEEL_CACHE=${RUNAI_WHEEL_CACHE:-/mnt/disks/vllm-data/wangziyi/runai-streamer-wheels-py312}
+[[ -d $(dirname "$RUNAI_WHEEL_CACHE") ]] || RUNAI_WHEEL_CACHE="$HOME/.cache/mooncake-torchtpu-runai-wheels"
 TAGS=${CDK_TAGS:-mooncake-torchtpu-vllm-bench}${CDK_ACK:+,antigravity,agent-jobs}
 RECIPE=${RECIPE:-mooncake-torchtpu-vllm-bench}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -53,15 +59,43 @@ SSH=(ssh -o BatchMode=yes)
 
 # Normalize MODE=xpyd_multi peer count: PEERS = NUM_PREFILL + NUM_DECODE - 1.
 CDK_ARGS=("$@")
-_arg_mode="" _arg_np="" _arg_nd="" _arg_peers=""
+_arg_mode="" _arg_np="" _arg_nd="" _arg_peers="" _arg_xla="" _arg_xla_dir="" _arg_xla_bkt=""
+_arg_model_uri="" _arg_model_stage="" _arg_model_dir="" _arg_model_bkt=""
 for _kv in "${CDK_ARGS[@]}"; do
     case "$_kv" in
         MODE=*) _arg_mode="${_kv#MODE=}" ;;
         NUM_PREFILL=*) _arg_np="${_kv#NUM_PREFILL=}" ;;
         NUM_DECODE=*) _arg_nd="${_kv#NUM_DECODE=}" ;;
         PEERS=*) _arg_peers="${_kv#PEERS=}" ;;
+        VLLM_XLA_CACHE_PATH=*) _arg_xla="${_kv#VLLM_XLA_CACHE_PATH=}" ;;
+        XLA_CACHE_GCS_DIR=*) _arg_xla_dir="${_kv#XLA_CACHE_GCS_DIR=}" ;;
+        XLA_CACHE_GCS_BUCKET=*) _arg_xla_bkt="${_kv#XLA_CACHE_GCS_BUCKET=}" ;;
+        MODEL_GCS_URI=*) _arg_model_uri="${_kv#MODEL_GCS_URI=}" ;;
+        MODEL_STAGE_MODE=*) _arg_model_stage="${_kv#MODEL_STAGE_MODE=}" ;;
+        MODEL_GCS_DIR=*) _arg_model_dir="${_kv#MODEL_GCS_DIR=}" ;;
+        MODEL_GCS_BUCKET=*) _arg_model_bkt="${_kv#MODEL_GCS_BUCKET=}" ;;
     esac
 done
+if [[ "$_arg_xla" == gs://*/* && -z "$_arg_xla_dir" ]]; then
+    _xla_rest="${_arg_xla#gs://}"
+    _xla_bkt="${_xla_rest%%/*}"
+    _xla_dir="${_xla_rest#*/}"
+    _xla_dir="${_xla_dir%/}"
+    if [[ -n "$_xla_bkt" && -n "$_xla_dir" ]]; then
+        [[ -z "$_arg_xla_bkt" ]] && CDK_ARGS+=("XLA_CACHE_GCS_BUCKET=$_xla_bkt")
+        CDK_ARGS+=("XLA_CACHE_GCS_DIR=$_xla_dir")
+    fi
+fi
+if [[ "$_arg_model_uri" == gs://*/* && -z "$_arg_model_dir" && "$_arg_model_stage" == "gcsfuse_copy" ]]; then
+    _m_rest="${_arg_model_uri#gs://}"
+    _m_bkt="${_m_rest%%/*}"
+    _m_dir="${_m_rest#*/}"
+    _m_dir="${_m_dir%/}"
+    if [[ -n "$_m_bkt" && -n "$_m_dir" ]]; then
+        [[ -z "$_arg_model_bkt" ]] && CDK_ARGS+=("MODEL_GCS_BUCKET=$_m_bkt")
+        CDK_ARGS+=("MODEL_GCS_DIR=$_m_dir")
+    fi
+fi
 if [[ "$_arg_mode" == "xpyd_multi" ]]; then
     _np="${_arg_np:-1}"
     _nd="${_arg_nd:-1}"
@@ -99,17 +133,19 @@ SH
 fi
 
 echo "== 1/4 bundling lightweight TorchTPU vLLM overlay into $BUNDLE"
-"$PYTHON_BIN" - "$BUNDLE" "$SITE" "$TPU_SYNC_SITE" "$VLLM_TORCHTPU" "$BENCH_DIR" "$TRACE_DIR" <<'PY'
+"$PYTHON_BIN" - "$BUNDLE" "$SITE" "$TPU_SYNC_SITE" "$VLLM_TORCHTPU" "$BENCH_DIR" "$TRACE_DIR" "$RUNAI_WHEEL_CACHE" "$BUNDLE_RUNAI_WHEELS" <<'PY'
+import glob
 import importlib.metadata as md
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
-bundle, mc_site, ts_site, vllm_tt, bench_dir, trace_dir = sys.argv[1:]
-site, ts_dst, vtt_dst, lib, bindir, bdest, tdest = (
+bundle, mc_site, ts_site, vllm_tt, bench_dir, trace_dir, runai_cache, bundle_runai = sys.argv[1:]
+site, ts_dst, vtt_dst, lib, bindir, bdest, tdest, rdest = (
     os.path.join(bundle, d)
     for d in (
         "site-packages",
@@ -119,9 +155,10 @@ site, ts_dst, vtt_dst, lib, bindir, bdest, tdest = (
         "bin",
         "vllm_bench",
         "traces",
+        "runai-wheels",
     )
 )
-for d in (site, ts_dst, vtt_dst, lib, bindir, bdest, tdest):
+for d in (site, ts_dst, vtt_dst, lib, bindir, bdest, tdest, rdest):
     shutil.rmtree(d, ignore_errors=True)
     os.makedirs(d, exist_ok=True)
 
@@ -239,8 +276,14 @@ try:
 except Exception:
     vtt_git, vtt_branch = "unknown", "unknown"
 
-# 4. Serving benchmark harness, router, disagg proxy, Raiden controller, and traces.
-for fname in ("serve_bench.py", "rr_router.py"):
+# 4. Serving benchmark harness, router, disagg proxy, agentic driver, Raiden controller, and traces.
+for fname in (
+    "serve_bench.py",
+    "rr_router.py",
+    "disagg_proxy.py",
+    "run_agentic_bench.py",
+    "extract_transfer_stats.py",
+):
     src = os.path.join(bench_dir, fname)
     if os.path.isfile(src):
         copy(src, os.path.join(bdest, fname))
@@ -248,6 +291,11 @@ for fname in ("toy_proxy_server.py", "run_raiden_controller.py"):
     src = os.path.join(vllm_tt, "examples", "disagg", fname)
     if os.path.isfile(src):
         copy(src, os.path.join(bdest, fname))
+agentic_src = os.path.join(
+    vllm_tt, "scripts", "vllm", "benchmarking", "agentic_benchmark", "benchmark_agentic.py"
+)
+if os.path.isfile(agentic_src):
+    copy(agentic_src, os.path.join(bdest, "benchmark_agentic.py"))
 
 if os.path.isdir(trace_dir):
     for f in ("conversation_trace.jsonl", "toolagent_trace.jsonl"):
@@ -283,6 +331,51 @@ for obj in objects:
 for name, path in needed.items():
     copy(path, os.path.join(lib, name))
 
+# 6. Offline wheelhouse for runai-model-streamer + GCS backend (~19 MiB) so
+#    vllm-torchtpu-prod pods stream gs:// weights with zero runtime PyPI access
+#    and without shadowing container protobuf/torch/numpy on PYTHONPATH.
+runai_summary = "disabled"
+if bundle_runai == "1":
+    os.makedirs(runai_cache, exist_ok=True)
+    have_cache = (
+        bool(glob.glob(os.path.join(runai_cache, "runai_model_streamer-*.whl")))
+        and bool(glob.glob(os.path.join(runai_cache, "runai_model_streamer_gcs-*.whl")))
+        and bool(glob.glob(os.path.join(runai_cache, "google_cloud_storage-*.whl")))
+        and bool(glob.glob(os.path.join(runai_cache, "humanize-*.whl")))
+    )
+    if not have_cache:
+        stage_dir = tempfile.mkdtemp(prefix=".stage_runai_", dir=runai_cache)
+        try:
+            subprocess.run(
+                [
+                    sys.executable, "-m", "pip", "download", "-q", "-d", stage_dir,
+                    "--no-deps", "--only-binary=:all:",
+                    "runai-model-streamer>=0.17", "runai-model-streamer-gcs>=0.17",
+                ],
+                check=True,
+            )
+            subprocess.run(
+                [
+                    sys.executable, "-m", "pip", "download", "-q", "-d", stage_dir,
+                    "--only-binary=:all:",
+                    "humanize", "google-cloud-storage>=2.0", "google-auth>=2.0",
+                ],
+                check=True,
+            )
+            for whl in glob.glob(os.path.join(stage_dir, "*.whl")):
+                shutil.move(whl, os.path.join(runai_cache, os.path.basename(whl)))
+        finally:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+    whls = sorted(glob.glob(os.path.join(runai_cache, "*.whl")))
+    for whl in whls:
+        copy(whl, os.path.join(rdest, os.path.basename(whl)))
+    tot_mib = sum(os.path.getsize(w) for w in whls) / (1024 * 1024)
+    core_whls = [
+        os.path.basename(w) for w in whls
+        if os.path.basename(w).startswith("runai_model_streamer")
+    ]
+    runai_summary = f"{len(whls)} wheels ({tot_mib:.1f} MiB: {', '.join(core_whls)})"
+
 with open(os.path.join(bundle, "BUNDLE_INFO"), "w") as out:
     out.write(
         f"torchtpu-vllm overlay built {time.strftime('%Y-%m-%d %H:%M:%S %Z')} "
@@ -290,6 +383,7 @@ with open(os.path.join(bundle, "BUNDLE_INFO"), "w") as out:
         f"mooncake-transfer-engine {mc_dist.version} (site={mc_site})\n"
         f"tpu-sync-torch {ts_ver} (site={ts_site})\n"
         f"vllm-torchtpu {vtt_branch}@{vtt_git} ({vllm_tt})\n"
+        f"runai-wheels {runai_summary}\n"
     )
 PY
 cat "$BUNDLE/BUNDLE_INFO"
@@ -340,7 +434,8 @@ args=$(printf ' %q' "${CDK_ARGS[@]}")
 
 echo "== 3/4 cdk job create $RECIPE${cluster_flag} ${CDK_ARGS[*]}"
 out=$("${SSH[@]}" "$CDK_HOST" "cdk $ack job create $RECIPE$cluster_flag -t $TAGS \
-    --active-deadline-seconds 7200 \
+    --active-deadline-seconds $ACTIVE_DEADLINE_S \
+    --pending-timeout-seconds $PENDING_TIMEOUT_S \
     --map-dir \"\$HOME/mooncake-cdk-torchtpu/bundle:*:/opt/mooncake-torchtpu\"$args" 2>&1) || {
     echo "$out" >&2
     exit 1

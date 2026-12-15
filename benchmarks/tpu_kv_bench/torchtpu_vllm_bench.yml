@@ -27,17 +27,45 @@
 #         TPURaidenOffloadingConnector]) + 1 cluster-wide global_registry_server.
 #
 # Key variables:
-#   IMAGE, MODE, BACKEND, PEERS, NUM_PREFILL, NUM_DECODE, MODEL, TP_SIZE,
-#   MAX_MODEL_LEN, GPU_MEM_UTIL, KV_CACHE_DTYPE, BLOCK_SIZE, HOST_CACHE_GB,
-#   LOCAL_BUFFER_MB, TENT_PROTOCOL, TENT_CONNECTIONS, TRANSFER_THREADS,
-#   MOONCAKE_METADATA_SERVER, UNIFIED_BLOCK_POOL, ATTENTION_BACKEND,
-#   NUM_GPU_BLOCKS_OVERRIDE, MAX_NUM_SEQS,
-#   MAX_NUM_BATCHED_TOKENS, PREFILL_MAX_NUM_BATCHED_TOKENS,
-#   DECODE_MAX_NUM_BATCHED_TOKENS, COMPILE_SIZES, PREFILL_COMPILE_SIZES,
-#   DECODE_COMPILE_SIZES, USE_MOE_SPARSE_CORE, KV_POOL_GROUP,
-#   ROUTER_POLICY, DECODE_ROUTING, RAIDEN_ADMISSION_FLAG, CHECK_COHERENCE,
-#   COHERENCE_PREFIX_TOKENS, ENABLE_XPROF, XPROF_START_DELAY_S, XPROF_DURATION_S,
-#   SCENARIOS, QPS, HF_TOKEN, VLLM_EXTRA_ARGS, BENCH_ARGS, CPU, MEMORY.
+#   IMAGE, MODE, BACKEND, PEERS, NUM_PREFILL, NUM_DECODE, MODEL, MODEL_GCS_URI,
+#   MODEL_GCS_BUCKET, MODEL_GCS_DIR, MODEL_COPY_WORKERS (default: 16),
+#   MODEL_STAGE_MODE (default: runai_streamer when MODEL_GCS_URI is set; or gcsfuse_copy | rsync),
+#   RUNAI_STREAMER_MEMORY_LIMIT (default: 4294967296), RUNAI_STREAMER_CONCURRENCY (default: 8),
+#   SERVED_MODEL_NAME, LOAD_FORMAT, MODEL_STORAGE_PVC,
+#   MODEL_STORAGE_CLASS, MODEL_STORAGE_SIZE, HF_STORAGE_SIZE,
+#   VLLM_XLA_CACHE_PATH, XLA_CACHE_GCS_BUCKET, XLA_CACHE_GCS_DIR,
+#   XLA_CACHE_SYNC_WORKERS (default: 16),
+#   GCSFUSE_CPU_LIMIT, GCSFUSE_MEMORY_LIMIT, GCSFUSE_EPHEMERAL_LIMIT (default: "0" = unlimited),
+#   VLLM_ENGINE_READY_TIMEOUT_S, VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS,
+#   WAIT_HEALTH_TIMEOUT_S, TP_SIZE, DP_SIZE, DCP_SIZE, CP_INTERLEAVE_SIZE,
+#   MAX_MODEL_LEN, GPU_MEM_UTIL,
+#   KV_CACHE_DTYPE, VLLM_KV_CACHE_LAYOUT (empty=HND iff ATTENTION_BACKEND=CUSTOM; none/auto unsets),
+#   BLOCK_SIZE (none/auto/0 omits --block-size), QUANTIZATION,
+#   TRUST_REMOTE_CODE, HOST_CACHE_GB, LOCAL_BUFFER_MB, TENT_PROTOCOL,
+#   TENT_CONNECTIONS, TRANSFER_THREADS, MOONCAKE_METADATA_SERVER,
+#   UNIFIED_BLOCK_POOL, ATTENTION_BACKEND (none/auto omits --attention-backend),
+#   NUM_GPU_BLOCKS_OVERRIDE (set to auto/none/0 to disable override),
+#   MAX_NUM_SEQS, MAX_NUM_BATCHED_TOKENS, PREFILL_MAX_NUM_BATCHED_TOKENS,
+#   DECODE_MAX_NUM_BATCHED_TOKENS, COMPILE_SIZES (none/auto omits --compilation-config),
+#   PREFILL_COMPILE_SIZES, DECODE_COMPILE_SIZES, USE_MOE_SPARSE_CORE,
+#   ENABLE_EXPERT_PARALLEL, ENABLE_EP_WEIGHT_FILTER, LANGUAGE_MODEL_ONLY,
+#   ENABLE_HYBRID_KV_CACHE, MAMBA_CACHE_MODE (align|none), ENABLE_PREFIX_CACHING,
+#   KV_POOL_GROUP, ROUTER_POLICY, PREFILL_ROUTING, PREFIX_HASH_CHARS,
+#   DECODE_ROUTING, RAIDEN_ADMISSION (qwen35|glm|dsv4|kimik3|none),
+#   RAIDEN_ADMISSION_FLAG, TPU_RAIDEN_POOL_STAGING_LEASES,
+#   TPU_RAIDEN_POOL_STAGING_BUDGET_MB,
+#   TPU_PREMAPPED_BUFFER_SIZE, TPU_PREMAPPED_BUFFER_TRANSFER_THRESHOLD_BYTES,
+#   NEW_MODEL_DESIGN, MODEL_IMPL_TYPE, MOE_REQUANTIZE_WEIGHT_DTYPE,
+#   MOE_REQUANTIZE_BLOCK_SIZE, TPU_ROPE_CACHE_ROW_MAJOR,
+#   TPU_MOE_HASH_TABLE_ROW_MAJOR, TORCHINDUCTOR_AUTOGRAD_CACHE,
+#   VLLM_USE_BREAKABLE_CUDAGRAPH, VLLM_USE_AOT_COMPILE, SKIP_JAX_PRECOMPILE,
+#   TRANSFORMERS_PIN,
+#   CHECK_COHERENCE, COHERENCE_PREFIX_TOKENS,
+#   ENABLE_XPROF, XPROF_START_DELAY_S, XPROF_DURATION_S,
+#   WORKLOAD_DRIVER, AGENTIC_ARGS, SCENARIOS, PREFIX_ORDER, NUM_PREFIXES,
+#   PREFIX_TOKENS, SUFFIX_TOKENS, OUTPUT_TOKENS, NUM_PROMPTS, MAX_CONCURRENCY,
+#   QPS, QPS_SWEEP, PROMPTS_PER_QPS, TTFT_SLO_MS, TPOT_SLO_MS, HF_TOKEN,
+#   VLLM_EXTRA_ARGS, EXTRA_SERVE_ARGS, BENCH_ARGS, CPU, MEMORY.
 apiVersion: jobset.x-k8s.io/v1alpha2
 kind: JobSet
 metadata:
@@ -58,6 +86,14 @@ spec:
         completions: 1
         backoffLimit: 0
         template:
+{{- if or (.XLA_CACHE_GCS_DIR | default "") (and (.MODEL_GCS_DIR | default "") (eq (.MODEL_STAGE_MODE | default "runai_streamer") "gcsfuse_copy")) }}
+          metadata:
+            annotations:
+              gke-gcsfuse/volumes: "true"
+              gke-gcsfuse/cpu-limit: "{{ .GCSFUSE_CPU_LIMIT | default "0" }}"
+              gke-gcsfuse/memory-limit: "{{ .GCSFUSE_MEMORY_LIMIT | default "0" }}"
+              gke-gcsfuse/ephemeral-storage-limit: "{{ .GCSFUSE_EPHEMERAL_LIMIT | default "0" }}"
+{{- end }}
           spec:
             nodeSelector:
               cloud.google.com/gke-tpu-accelerator: "tpu7x"
@@ -74,7 +110,56 @@ spec:
             - name: huggingface-storage
               emptyDir:
                 medium: Memory
-                sizeLimit: 120Gi
+                sizeLimit: {{ .HF_STORAGE_SIZE | default "120Gi" }}
+{{- if or (and (.MODEL_GCS_DIR | default "") (eq (.MODEL_STAGE_MODE | default "runai_streamer") "gcsfuse_copy")) (and (.MODEL_GCS_URI | default "") (eq (.MODEL_STAGE_MODE | default "runai_streamer") "rsync")) (eq (.MODEL_STORAGE_PVC | default "") "1") }}
+            - name: model-storage
+              ephemeral:
+                volumeClaimTemplate:
+                  spec:
+                    storageClassName: "{{ .MODEL_STORAGE_CLASS | default "dynamic-rwo" }}"
+                    accessModes: [ "ReadWriteOnce" ]
+                    resources:
+                      requests:
+                        storage: "{{ .MODEL_STORAGE_SIZE | default "2Ti" }}"
+{{- end }}
+{{- if and (.MODEL_GCS_DIR | default "") (eq (.MODEL_STAGE_MODE | default "runai_streamer") "gcsfuse_copy") }}
+            - name: model-gcs
+              csi:
+                driver: gcsfuse.csi.storage.gke.io
+                readOnly: true
+                volumeAttributes:
+                  bucketName: "{{ .MODEL_GCS_BUCKET | default "cloud-devkit" }}"
+                  mountOptions: "only-dir={{ .MODEL_GCS_DIR }},implicit-dirs"
+{{- end }}
+{{- if (.XLA_CACHE_GCS_DIR | default "") }}
+            - name: xla-cache
+              csi:
+                driver: gcsfuse.csi.storage.gke.io
+                volumeAttributes:
+                  bucketName: "{{ .XLA_CACHE_GCS_BUCKET | default "cloud-devkit" }}"
+                  mountOptions: "only-dir={{ .XLA_CACHE_GCS_DIR }},implicit-dirs"
+{{- end }}
+{{- if and (.MODEL_GCS_URI | default "") (eq (.MODEL_STAGE_MODE | default "runai_streamer") "rsync") }}
+            initContainers:
+            - name: fetch-weights
+              image: google/cloud-sdk:slim
+              command: ["/bin/bash", "-c"]
+              args:
+              - |
+                set -euo pipefail
+                T0=$(date +%s)
+                echo "STARTUP_MARK rsync_begin $(date -u +%FT%TZ) uri={{ .MODEL_GCS_URI }}"
+                mkdir -p /models/model
+                gcloud storage rsync -r "{{ .MODEL_GCS_URI }}" /models/model
+                echo "STARTUP_MARK rsync_done dt=$(($(date +%s)-T0))s"
+                du -sh /models/model
+              volumeMounts:
+              - name: model-storage
+                mountPath: /models
+              resources:
+                requests: { cpu: "16", memory: "32Gi" }
+                limits: { cpu: "32", memory: "64Gi" }
+{{- end }}
             containers:
             - name: peer
               image: {{ .IMAGE | default "us-central1-docker.pkg.dev/cloud-ullm-inference-ci-cd/vllm-torchtpu/vllm-torchtpu-prod:nightly-20261129" }}
@@ -89,6 +174,19 @@ spec:
                 readOnly: true
               - name: huggingface-storage
                 mountPath: /root/.cache/huggingface
+{{- if or (and (.MODEL_GCS_DIR | default "") (eq (.MODEL_STAGE_MODE | default "runai_streamer") "gcsfuse_copy")) (and (.MODEL_GCS_URI | default "") (eq (.MODEL_STAGE_MODE | default "runai_streamer") "rsync")) (eq (.MODEL_STORAGE_PVC | default "") "1") }}
+              - name: model-storage
+                mountPath: /models
+{{- end }}
+{{- if and (.MODEL_GCS_DIR | default "") (eq (.MODEL_STAGE_MODE | default "runai_streamer") "gcsfuse_copy") }}
+              - name: model-gcs
+                mountPath: /model-gcs
+                readOnly: true
+{{- end }}
+{{- if (.XLA_CACHE_GCS_DIR | default "") }}
+              - name: xla-cache
+                mountPath: /xla-cache
+{{- end }}
               env:
               - name: JS_NAME
                 valueFrom:
@@ -105,6 +203,8 @@ spec:
               - {name: PYTHONHASHSEED, value: "0"}
               - {name: VLLM_ALLOW_LONG_MAX_MODEL_LEN, value: "1"}
               - {name: VLLM_NO_USAGE_STATS, value: "1"}
+              - {name: VLLM_ENGINE_READY_TIMEOUT_S, value: "{{ .VLLM_ENGINE_READY_TIMEOUT_S | default "2700" }}"}
+              - {name: VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS, value: "{{ .VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS | default "1800" }}"}
               - {name: XLA_PYTHON_CLIENT_PREALLOCATE, value: "false"}
               - {name: HF_TOKEN, value: "{{ .HF_TOKEN | default "" }}"}
               command: ["/bin/bash", "-c"]
@@ -144,11 +244,28 @@ spec:
                 NUM_PREFILL="{{ .NUM_PREFILL | default "1" }}"
                 NUM_DECODE="{{ .NUM_DECODE | default "1" }}"
                 MODEL="{{ .MODEL | default "" }}"
+                MODEL_GCS_URI="{{ .MODEL_GCS_URI | default "" }}"
+                MODEL_GCS_DIR_CFG="{{ .MODEL_GCS_DIR | default "" }}"
+                MODEL_STAGE_MODE="{{ .MODEL_STAGE_MODE | default "" }}"
+                MODEL_COPY_WORKERS="{{ .MODEL_COPY_WORKERS | default "16" }}"
+                RUNAI_STREAMER_MEMORY_LIMIT_CFG="{{ .RUNAI_STREAMER_MEMORY_LIMIT | default "4294967296" }}"
+                RUNAI_STREAMER_CONCURRENCY_CFG="{{ .RUNAI_STREAMER_CONCURRENCY | default "8" }}"
+                SERVED_MODEL_NAME="{{ .SERVED_MODEL_NAME | default "" }}"
+                LOAD_FORMAT="{{ .LOAD_FORMAT | default "" }}"
+                VLLM_XLA_CACHE_PATH_CFG="{{ .VLLM_XLA_CACHE_PATH | default "" }}"
+                XLA_CACHE_GCS_DIR_CFG="{{ .XLA_CACHE_GCS_DIR | default "" }}"
+                XLA_CACHE_SYNC_WORKERS="{{ .XLA_CACHE_SYNC_WORKERS | default "16" }}"
                 TP_SIZE="{{ .TP_SIZE | default "8" }}"
+                DP_SIZE="{{ .DP_SIZE | default "1" }}"
+                DCP_SIZE="{{ .DCP_SIZE | default "" }}"
+                CP_INTERLEAVE_SIZE="{{ .CP_INTERLEAVE_SIZE | default "" }}"
                 MAX_MODEL_LEN="{{ .MAX_MODEL_LEN | default "" }}"
                 GPU_MEM_UTIL="{{ .GPU_MEM_UTIL | default "" }}"
                 KV_CACHE_DTYPE="{{ .KV_CACHE_DTYPE | default "fp8" }}"
+                VLLM_KV_CACHE_LAYOUT_CFG="{{ .VLLM_KV_CACHE_LAYOUT | default "" }}"
                 BLOCK_SIZE="{{ .BLOCK_SIZE | default "" }}"
+                QUANTIZATION="{{ .QUANTIZATION | default "" }}"
+                TRUST_REMOTE_CODE="{{ .TRUST_REMOTE_CODE | default "" }}"
                 HOST_CACHE_GB="{{ .HOST_CACHE_GB | default "" }}"
                 LOCAL_BUFFER_MB="{{ .LOCAL_BUFFER_MB | default "512" }}"
                 TENT_PROTOCOL="{{ .TENT_PROTOCOL | default "hp_tcp" }}"
@@ -166,11 +283,47 @@ spec:
                 PREFILL_COMPILE_SIZES="{{ .PREFILL_COMPILE_SIZES | default "" }}"
                 DECODE_COMPILE_SIZES="{{ .DECODE_COMPILE_SIZES | default "16,64" }}"
                 USE_MOE_SPARSE_CORE_CFG="{{ .USE_MOE_SPARSE_CORE | default "0" }}"
+                ENABLE_EXPERT_PARALLEL="{{ .ENABLE_EXPERT_PARALLEL | default "1" }}"
+                ENABLE_EP_WEIGHT_FILTER="{{ .ENABLE_EP_WEIGHT_FILTER | default "0" }}"
+                LANGUAGE_MODEL_ONLY="{{ .LANGUAGE_MODEL_ONLY | default "1" }}"
+                ENABLE_HYBRID_KV_CACHE="{{ .ENABLE_HYBRID_KV_CACHE | default "1" }}"
+                MAMBA_CACHE_MODE="{{ .MAMBA_CACHE_MODE | default "align" }}"
+                ENABLE_PREFIX_CACHING="{{ .ENABLE_PREFIX_CACHING | default "" }}"
                 KV_POOL_GROUP="{{ .KV_POOL_GROUP | default "xpyd-qwen35-pool" }}"
-                RAIDEN_ADMISSION_FLAG="{{ .RAIDEN_ADMISSION_FLAG | default "TPU_RAIDEN_QWEN35_ADMISSION" }}"
+                RAIDEN_ADMISSION="{{ .RAIDEN_ADMISSION | default "" }}"
+                RAIDEN_ADMISSION_FLAG="{{ .RAIDEN_ADMISSION_FLAG | default "" }}"
+                TPU_RAIDEN_POOL_STAGING_LEASES_CFG="{{ .TPU_RAIDEN_POOL_STAGING_LEASES | default "" }}"
+                TPU_RAIDEN_POOL_STAGING_BUDGET_MB_CFG="{{ .TPU_RAIDEN_POOL_STAGING_BUDGET_MB | default "" }}"
+                TPU_PREMAPPED_BUFFER_SIZE_CFG="{{ .TPU_PREMAPPED_BUFFER_SIZE | default "" }}"
+                TPU_PREMAPPED_BUFFER_THRESHOLD_CFG="{{ .TPU_PREMAPPED_BUFFER_TRANSFER_THRESHOLD_BYTES | default "" }}"
+                NEW_MODEL_DESIGN_CFG="{{ .NEW_MODEL_DESIGN | default "" }}"
+                MODEL_IMPL_TYPE_CFG="{{ .MODEL_IMPL_TYPE | default "" }}"
+                MOE_REQUANTIZE_WEIGHT_DTYPE_CFG="{{ .MOE_REQUANTIZE_WEIGHT_DTYPE | default "" }}"
+                MOE_REQUANTIZE_BLOCK_SIZE_CFG="{{ .MOE_REQUANTIZE_BLOCK_SIZE | default "" }}"
+                TPU_ROPE_CACHE_ROW_MAJOR_CFG="{{ .TPU_ROPE_CACHE_ROW_MAJOR | default "" }}"
+                TPU_MOE_HASH_TABLE_ROW_MAJOR_CFG="{{ .TPU_MOE_HASH_TABLE_ROW_MAJOR | default "" }}"
+                TORCHINDUCTOR_AUTOGRAD_CACHE_CFG="{{ .TORCHINDUCTOR_AUTOGRAD_CACHE | default "" }}"
+                VLLM_USE_BREAKABLE_CUDAGRAPH_CFG="{{ .VLLM_USE_BREAKABLE_CUDAGRAPH | default "" }}"
+                VLLM_USE_AOT_COMPILE_CFG="{{ .VLLM_USE_AOT_COMPILE | default "" }}"
+                SKIP_JAX_PRECOMPILE_CFG="{{ .SKIP_JAX_PRECOMPILE | default "" }}"
+                TRANSFORMERS_PIN="{{ .TRANSFORMERS_PIN | default "" }}"
                 ENABLE_XPROF="{{ .ENABLE_XPROF | default "0" }}"
                 VLLM_EXTRA_ARGS="{{ .VLLM_EXTRA_ARGS | default "" }}"
+                EXTRA_SERVE_ARGS="{{ .EXTRA_SERVE_ARGS | default "" }}"
                 NODE_ID=$(( ${PEER_INDEX:-0} + 1 ))
+                MODEL_EXPLICIT="$MODEL"
+                if [ -n "$RAIDEN_ADMISSION" ]; then
+                  case "${RAIDEN_ADMISSION,,}" in
+                    qwen35) RAIDEN_ADMISSION_FLAG="TPU_RAIDEN_QWEN35_ADMISSION" ;;
+                    glm|glm52) RAIDEN_ADMISSION_FLAG="TPU_RAIDEN_GLM_ADMISSION" ;;
+                    dsv4) RAIDEN_ADMISSION_FLAG="TPU_RAIDEN_DSV4_ADMISSION" ;;
+                    kimik3) RAIDEN_ADMISSION_FLAG="TPU_RAIDEN_KIMIK3_ADMISSION" ;;
+                    none) RAIDEN_ADMISSION_FLAG="" ;;
+                    *) echo "[peer] Unknown RAIDEN_ADMISSION=$RAIDEN_ADMISSION" >&2; exit 1 ;;
+                  esac
+                elif [ -z "$RAIDEN_ADMISSION_FLAG" ]; then
+                  RAIDEN_ADMISSION_FLAG="TPU_RAIDEN_QWEN35_ADMISSION"
+                fi
 
                 if [ "$MODE" = "xpyd_multi" ]; then
                   [ -z "$MODEL" ] && MODEL="Qwen/Qwen3.5-35B-A3B-FP8"
@@ -181,10 +334,15 @@ spec:
                   [ -z "$ATTENTION_BACKEND" ] && ATTENTION_BACKEND="CUSTOM"
                   [ -z "$NUM_GPU_BLOCKS_OVERRIDE" ] && NUM_GPU_BLOCKS_OVERRIDE="128"
                   [ -z "$MAX_NUM_SEQS" ] && MAX_NUM_SEQS="16"
+                  [ -z "$TRUST_REMOTE_CODE" ] && TRUST_REMOTE_CODE="1"
+                  [ -z "$ENABLE_PREFIX_CACHING" ] && ENABLE_PREFIX_CACHING="1"
                   [ -z "$PREFILL_COMPILE_SIZES" ] && PREFILL_COMPILE_SIZES="$COMPILE_SIZES"
                   [ -z "$PREFILL_MAX_NUM_BATCHED_TOKENS" ] && PREFILL_MAX_NUM_BATCHED_TOKENS="$MAX_NUM_BATCHED_TOKENS"
                   if [ -z "$DECODE_MAX_NUM_BATCHED_TOKENS" ]; then
-                    DECODE_MAX_NUM_BATCHED_TOKENS=$(tr ',' '\n' <<<"$DECODE_COMPILE_SIZES" | tr -d ' ' | grep -v '^$' | sort -n | tail -n 1)
+                    case "${DECODE_COMPILE_SIZES,,}" in
+                      ""|none|auto) DECODE_MAX_NUM_BATCHED_TOKENS="$MAX_NUM_BATCHED_TOKENS" ;;
+                      *) DECODE_MAX_NUM_BATCHED_TOKENS=$(tr ',' '\n' <<<"$DECODE_COMPILE_SIZES" | tr -d ' ' | grep -v '^$' | sort -n | tail -n 1) ;;
+                    esac
                   fi
                 else
                   [ -z "$MODEL" ] && MODEL="Qwen/Qwen3-32B"
@@ -192,9 +350,260 @@ spec:
                   [ -z "$GPU_MEM_UTIL" ] && GPU_MEM_UTIL="0.70"
                   [ -z "$BLOCK_SIZE" ] && BLOCK_SIZE="128"
                   [ -z "$HOST_CACHE_GB" ] && HOST_CACHE_GB="32"
+                  [ -z "$TRUST_REMOTE_CODE" ] && TRUST_REMOTE_CODE="0"
+                  if [ -z "$ENABLE_PREFIX_CACHING" ]; then
+                    ENABLE_PREFIX_CACHING=$([ "$MODE" = "disagg_1p1d" ] && echo "0" || echo "1")
+                  fi
                 fi
+                case "${NUM_GPU_BLOCKS_OVERRIDE,,}" in
+                  ""|auto|none|0) NUM_GPU_BLOCKS_OVERRIDE="" ;;
+                esac
+                case "${BLOCK_SIZE,,}" in
+                  ""|auto|none|0) BLOCK_SIZE="" ;;
+                esac
+                case "${ATTENTION_BACKEND,,}" in
+                  ""|auto|none) ATTENTION_BACKEND="" ;;
+                esac
+                case "${MAMBA_CACHE_MODE,,}" in
+                  ""|none) MAMBA_CACHE_MODE="" ;;
+                esac
+                case "${DCP_SIZE,,}" in
+                  ""|none|auto|0|1) DCP_SIZE="1" ;;
+                esac
+                case "${CP_INTERLEAVE_SIZE,,}" in
+                  ""|none|auto) CP_INTERLEAVE_SIZE="" ;;
+                esac
+                if [ "$DCP_SIZE" -gt 1 ] && [ -z "$CP_INTERLEAVE_SIZE" ]; then
+                  CP_INTERLEAVE_SIZE="4"
+                fi
+                case "${VLLM_KV_CACHE_LAYOUT_CFG,,}" in
+                  none|auto) unset VLLM_KV_CACHE_LAYOUT ;;
+                  "")
+                    if [ "${ATTENTION_BACKEND^^}" = "CUSTOM" ]; then
+                      export VLLM_KV_CACHE_LAYOUT="HND"
+                    else
+                      unset VLLM_KV_CACHE_LAYOUT
+                    fi
+                    ;;
+                  *) export VLLM_KV_CACHE_LAYOUT="$VLLM_KV_CACHE_LAYOUT_CFG" ;;
+                esac
 
-                export TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL="$UNIFIED_BLOCK_POOL"
+                copy_xla_cache_parallel() {
+                  local src="$1" dst="$2" workers="${3:-16}" strict="${4:-0}" tag="${5:-xla_cache_copy}"
+                  [ -d "$src" ] || return 0
+                  mkdir -p "$dst"
+                  python3 - "$src" "$dst" "$workers" "$strict" "$tag" <<'PY'
+                import concurrent.futures, os, sys, time
+
+                src_root, dst_root = sys.argv[1], sys.argv[2]
+                workers = max(1, int(sys.argv[3]))
+                strict = int(sys.argv[4]) != 0
+                tag = sys.argv[5]
+                t0 = time.monotonic()
+                dirs, tasks = [], []
+                for root, _, files in os.walk(src_root):
+                    rel_dir = os.path.relpath(root, src_root)
+                    dst_dir = dst_root if rel_dir == "." else os.path.join(dst_root, rel_dir)
+                    dirs.append(dst_dir)
+                    for name in files:
+                        sp = os.path.join(root, name)
+                        dp = os.path.join(dst_dir, name)
+                        is_link = os.path.islink(sp)
+                        size = 0
+                        if not is_link:
+                            try:
+                                size = os.path.getsize(sp)
+                            except OSError:
+                                size = 0
+                        tasks.append((size, sp, dp, is_link))
+                for d in dirs:
+                    try:
+                        os.makedirs(d, exist_ok=True)
+                    except OSError:
+                        pass
+                tasks.sort(key=lambda t: t[0], reverse=True)
+                CHUNK = 4 * 1024 * 1024
+
+                def copy_one(item):
+                    _, sp, dp, is_link = item
+                    if os.path.lexists(dp):
+                        return (0, 1, 0, 0)
+                    if is_link:
+                        try:
+                            os.symlink(os.readlink(sp), dp)
+                            return (1, 0, 0, 0)
+                        except FileExistsError:
+                            return (0, 1, 0, 0)
+                        except FileNotFoundError:
+                            return (0, 0, 1, 0) if strict else (0, 1, 0, 0)
+                        except OSError:
+                            return (0, 0, 1, 0)
+                    for attempt in range(3):
+                        nbytes = 0
+                        created = False
+                        try:
+                            with open(sp, "rb") as rf:
+                                with open(dp, "xb") as wf:
+                                    created = True
+                                    while True:
+                                        buf = rf.read(CHUNK)
+                                        if not buf:
+                                            break
+                                        wf.write(buf)
+                                        nbytes += len(buf)
+                            return (1, 0, 0, nbytes)
+                        except FileExistsError:
+                            return (0, 1, 0, 0)
+                        except OSError as exc:
+                            if created:
+                                try:
+                                    os.unlink(dp)
+                                except OSError:
+                                    pass
+                            if isinstance(exc, FileNotFoundError) and not strict:
+                                return (0, 1, 0, 0)
+                            if attempt < 2:
+                                time.sleep(2 * (attempt + 1))
+                                continue
+                            return (0, 0, 1, 0)
+                    return (0, 0, 1, 0)
+
+                copied = skipped = errors = total_bytes = 0
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+                    for c, s, e, b in ex.map(copy_one, tasks):
+                        copied += c
+                        skipped += s
+                        errors += e
+                        total_bytes += b
+                dt = max(time.monotonic() - t0, 1e-6)
+                mib = total_bytes / (1024 * 1024)
+                print(
+                    f"{tag} src={src_root} dst={dst_root} workers={workers} "
+                    f"copied={copied} skipped={skipped} errors={errors} "
+                    f"mib={mib:.1f} elapsed_s={dt:.2f} rate_mibs={mib / dt:.1f}",
+                    flush=True,
+                )
+                if strict and errors > 0:
+                    sys.exit(1)
+                PY
+                }
+
+                MODEL_ARG="$MODEL"
+                RUNAI_LOADER_EXTRA_CONFIG=""
+                if [ -n "$MODEL_GCS_URI" ] || [ -n "$MODEL_GCS_DIR_CFG" ]; then
+                  if [ -z "$SERVED_MODEL_NAME" ]; then
+                    if [ -n "$MODEL_EXPLICIT" ]; then
+                      SERVED_MODEL_NAME="$MODEL_EXPLICIT"
+                    elif [ -n "$MODEL_GCS_URI" ]; then
+                      SERVED_MODEL_NAME=$(basename "${MODEL_GCS_URI%/}")
+                      MODEL="$SERVED_MODEL_NAME"
+                    else
+                      SERVED_MODEL_NAME=$(basename "${MODEL_GCS_DIR_CFG%/}")
+                      MODEL="$SERVED_MODEL_NAME"
+                    fi
+                  fi
+                  if [ -z "$MODEL_STAGE_MODE" ]; then
+                    if [ -n "$MODEL_GCS_DIR_CFG" ] && [ -z "$MODEL_GCS_URI" ]; then
+                      MODEL_STAGE_MODE="gcsfuse_copy"
+                    else
+                      MODEL_STAGE_MODE="runai_streamer"
+                    fi
+                  fi
+                  if [ "$MODEL_STAGE_MODE" = "gcsfuse_copy" ]; then
+                    MODEL_ARG="/models/model"
+                    if [ ! -d /model-gcs ]; then
+                      echo "[peer] ERROR: MODEL_STAGE_MODE=gcsfuse_copy requires /model-gcs mount (pass MODEL_GCS_DIR or use run_torchtpu_vllm_bench.sh)" >&2
+                      exit 1
+                    fi
+                    STAGE_T0=$(date +%s)
+                    echo "STARTUP_MARK model_stage_begin $(date -u +%FT%TZ) role=peer mode=gcsfuse_copy src=/model-gcs dst=$MODEL_ARG workers=$MODEL_COPY_WORKERS"
+                    mkdir -p "$MODEL_ARG"
+                    copy_xla_cache_parallel /model-gcs "$MODEL_ARG" "$MODEL_COPY_WORKERS" 1 model_stage_copy
+                    if [ ! -s "$MODEL_ARG/config.json" ]; then
+                      echo "[peer] ERROR: staged model missing $MODEL_ARG/config.json" >&2
+                      exit 1
+                    fi
+                    STAGE_DT=$(( $(date +%s) - STAGE_T0 ))
+                    echo "STARTUP_MARK model_stage_done $(date -u +%FT%TZ) role=peer mode=gcsfuse_copy dt=${STAGE_DT}s size=$(du -sh "$MODEL_ARG" | awk '{print $1}')"
+                  elif [ "$MODEL_STAGE_MODE" = "rsync" ]; then
+                    MODEL_ARG="/models/model"
+                    if [ ! -d "$MODEL_ARG" ] || [ -z "$(ls -A "$MODEL_ARG" 2>/dev/null)" ]; then
+                      mkdir -p "$MODEL_ARG"
+                      gcloud storage rsync -r "$MODEL_GCS_URI" "$MODEL_ARG"
+                    fi
+                  elif [ "$MODEL_STAGE_MODE" = "runai_streamer" ]; then
+                    if [ -z "$MODEL_GCS_URI" ]; then
+                      echo "[peer] ERROR: MODEL_STAGE_MODE=runai_streamer requires MODEL_GCS_URI=gs://..." >&2
+                      exit 1
+                    fi
+                    if ! python3 -c "import runai_model_streamer, runai_model_streamer_gcs, humanize; from google.cloud import storage" 2>/dev/null; then
+                      echo "[peer] installing runai-model-streamer (+gcs)..."
+                      if [ -d "$B/runai-wheels" ] && ls "$B/runai-wheels"/*.whl >/dev/null 2>&1; then
+                        {
+                          python3 -m pip install -q --no-cache-dir --no-index --find-links "$B/runai-wheels" --no-deps runai-model-streamer runai-model-streamer-gcs \
+                          && python3 -m pip install -q --no-cache-dir --no-index --find-links "$B/runai-wheels" --upgrade-strategy only-if-needed humanize google-cloud-storage google-auth
+                        } || python3 -m pip install -q --no-cache-dir "runai-model-streamer>=0.17" "runai-model-streamer-gcs>=0.17"
+                      else
+                        python3 -m pip install -q --no-cache-dir "runai-model-streamer>=0.17" "runai-model-streamer-gcs>=0.17"
+                      fi
+                      python3 -c "import runai_model_streamer, runai_model_streamer_gcs, humanize; from google.cloud import storage"
+                    fi
+                    MODEL_ARG="$MODEL_GCS_URI"
+                    [ -z "$LOAD_FORMAT" ] && LOAD_FORMAT="runai_streamer"
+                    export RUNAI_STREAMER_MEMORY_LIMIT="$RUNAI_STREAMER_MEMORY_LIMIT_CFG"
+                    export RUNAI_STREAMER_CONCURRENCY="$RUNAI_STREAMER_CONCURRENCY_CFG"
+                    RUNAI_LOADER_EXTRA_CONFIG="{\"memory_limit\":${RUNAI_STREAMER_MEMORY_LIMIT_CFG},\"concurrency\":${RUNAI_STREAMER_CONCURRENCY_CFG}}"
+                    case " $VLLM_EXTRA_ARGS $EXTRA_SERVE_ARGS " in
+                      *"--safetensors-load-strategy"*)
+                        echo "[peer] note: --safetensors-load-strategy is ignored under --load-format runai_streamer" ;;
+                    esac
+                    rm -f /tmp/prewarm_model_dir.txt
+                    STAGE_T0=$(date +%s)
+                    python3 - "$MODEL_GCS_URI" /tmp/prewarm_model_dir.txt <<'PYWARM' || true
+                import os, sys
+                try:
+                    from vllm.transformers_utils.runai_utils import ObjectStorageModel
+                    url, out_file = sys.argv[1], sys.argv[2]
+                    m = ObjectStorageModel(url)
+                    m.pull_files(url, allow_pattern=["*.model", "*.py", "*.json"])
+                    m.pull_files(url, ignore_pattern=["*.pt", "*.safetensors", "*.bin", "*.tensors", "*.pth"])
+                    with open(out_file, "w", encoding="utf-8") as f:
+                        f.write(str(m.dir).strip())
+                    print("[peer] prewarmed metadata:", m.dir, flush=True)
+                except Exception as exc:
+                    print(f"[peer] metadata prewarm skipped: {exc}", file=sys.stderr, flush=True)
+                PYWARM
+                    echo "STARTUP_MARK model_stage_done $(date -u +%FT%TZ) role=peer mode=runai_streamer dt=$(( $(date +%s) - STAGE_T0 ))s"
+                  else
+                    echo "[peer] Unknown MODEL_STAGE_MODE=$MODEL_STAGE_MODE" >&2; exit 1
+                  fi
+                fi
+                [ -z "$SERVED_MODEL_NAME" ] && SERVED_MODEL_NAME="$MODEL"
+
+                case "${UNIFIED_BLOCK_POOL,,}" in
+                  ""|none) unset TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL ;;
+                  *) export TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL="$UNIFIED_BLOCK_POOL" ;;
+                esac
+                [ -n "$NEW_MODEL_DESIGN_CFG" ] && export NEW_MODEL_DESIGN="$NEW_MODEL_DESIGN_CFG"
+                [ -n "$MODEL_IMPL_TYPE_CFG" ] && export MODEL_IMPL_TYPE="$MODEL_IMPL_TYPE_CFG"
+                [ -n "$MOE_REQUANTIZE_WEIGHT_DTYPE_CFG" ] && export MOE_REQUANTIZE_WEIGHT_DTYPE="$MOE_REQUANTIZE_WEIGHT_DTYPE_CFG"
+                [ -n "$MOE_REQUANTIZE_BLOCK_SIZE_CFG" ] && export MOE_REQUANTIZE_BLOCK_SIZE="$MOE_REQUANTIZE_BLOCK_SIZE_CFG"
+                [ -n "$TPU_ROPE_CACHE_ROW_MAJOR_CFG" ] && export TPU_ROPE_CACHE_ROW_MAJOR="$TPU_ROPE_CACHE_ROW_MAJOR_CFG"
+                [ -n "$TPU_MOE_HASH_TABLE_ROW_MAJOR_CFG" ] && export TPU_MOE_HASH_TABLE_ROW_MAJOR="$TPU_MOE_HASH_TABLE_ROW_MAJOR_CFG"
+                [ -n "$TORCHINDUCTOR_AUTOGRAD_CACHE_CFG" ] && export TORCHINDUCTOR_AUTOGRAD_CACHE="$TORCHINDUCTOR_AUTOGRAD_CACHE_CFG"
+                [ -n "$VLLM_USE_BREAKABLE_CUDAGRAPH_CFG" ] && export VLLM_USE_BREAKABLE_CUDAGRAPH="$VLLM_USE_BREAKABLE_CUDAGRAPH_CFG"
+                [ -n "$VLLM_USE_AOT_COMPILE_CFG" ] && export VLLM_USE_AOT_COMPILE="$VLLM_USE_AOT_COMPILE_CFG"
+                [ -n "$SKIP_JAX_PRECOMPILE_CFG" ] && export SKIP_JAX_PRECOMPILE="$SKIP_JAX_PRECOMPILE_CFG"
+                [ -n "$TPU_RAIDEN_POOL_STAGING_LEASES_CFG" ] && export TPU_RAIDEN_POOL_STAGING_LEASES="$TPU_RAIDEN_POOL_STAGING_LEASES_CFG"
+                [ -n "$TPU_RAIDEN_POOL_STAGING_BUDGET_MB_CFG" ] && export TPU_RAIDEN_POOL_STAGING_BUDGET_MB="$TPU_RAIDEN_POOL_STAGING_BUDGET_MB_CFG"
+                [ -n "$TPU_PREMAPPED_BUFFER_SIZE_CFG" ] && export TPU_PREMAPPED_BUFFER_SIZE="$TPU_PREMAPPED_BUFFER_SIZE_CFG"
+                [ -n "$TPU_PREMAPPED_BUFFER_THRESHOLD_CFG" ] && export TPU_PREMAPPED_BUFFER_TRANSFER_THRESHOLD_BYTES="$TPU_PREMAPPED_BUFFER_THRESHOLD_CFG"
+                if [ -n "$TRANSFORMERS_PIN" ]; then
+                  if ! python3 -c "import sys, transformers; parts = lambda v: tuple(int(x) for x in v.split('.')[:3] if x.isdigit()); sys.exit(0 if parts(transformers.__version__) >= parts(sys.argv[1]) else 1)" "$TRANSFORMERS_PIN" 2>/dev/null; then
+                    echo "[peer] installing transformers==$TRANSFORMERS_PIN"
+                    pip install -q -U "transformers==$TRANSFORMERS_PIN" || pip install -q --force-reinstall "transformers==$TRANSFORMERS_PIN"
+                  fi
+                fi
                 XPROF_LOCAL_DIR=""
                 if [ "$ENABLE_XPROF" = "1" ]; then
                   # Keep phased profiler off so HTTP /start_profile + /stop_profile captures
@@ -233,7 +642,7 @@ spec:
                   python3 - "$host" "$port" <<'PY'
                 import socket, sys, time
                 h, p = sys.argv[1], int(sys.argv[2])
-                for _ in range(900):
+                for _ in range(1800):
                     try:
                         with socket.create_connection((h, p), timeout=2):
                             sys.exit(0)
@@ -245,18 +654,36 @@ spec:
 
                 KV_ARGS=()
                 COMMON_ARGS=(
-                  --model "$MODEL"
+                  --model "$MODEL_ARG"
                   --host 0.0.0.0
                   --tensor-parallel-size "$TP_SIZE"
                   --max-model-len "$MAX_MODEL_LEN"
                   --gpu-memory-utilization "$GPU_MEM_UTIL"
                   --kv-cache-dtype "$KV_CACHE_DTYPE"
-                  --block-size "$BLOCK_SIZE"
                   --seed 42
                 )
+                if [ "$DP_SIZE" -gt 1 ]; then
+                  COMMON_ARGS+=(--data-parallel-size "$DP_SIZE" --data-parallel-size-local "$DP_SIZE" --api-server-count 1)
+                fi
+                if [ "$DCP_SIZE" -gt 1 ]; then
+                  COMMON_ARGS+=(--decode-context-parallel-size "$DCP_SIZE")
+                fi
+                [ -n "$CP_INTERLEAVE_SIZE" ] && COMMON_ARGS+=(--cp-kv-cache-interleave-size "$CP_INTERLEAVE_SIZE")
+                [ -n "$BLOCK_SIZE" ] && COMMON_ARGS+=(--block-size "$BLOCK_SIZE")
+                [ -n "$QUANTIZATION" ] && COMMON_ARGS+=(--quantization "$QUANTIZATION")
+                [ "$TRUST_REMOTE_CODE" = "1" ] && COMMON_ARGS+=(--trust-remote-code)
+                [ -n "$SERVED_MODEL_NAME" ] && [ "$SERVED_MODEL_NAME" != "$MODEL_ARG" ] && COMMON_ARGS+=(--served-model-name "$SERVED_MODEL_NAME")
+                [ -n "$LOAD_FORMAT" ] && COMMON_ARGS+=(--load-format "$LOAD_FORMAT")
+                if [ -n "$RUNAI_LOADER_EXTRA_CONFIG" ]; then
+                  case " $VLLM_EXTRA_ARGS $EXTRA_SERVE_ARGS " in
+                    *"--model-loader-extra-config"*) ;;
+                    *) COMMON_ARGS+=(--model-loader-extra-config "$RUNAI_LOADER_EXTRA_CONFIG") ;;
+                  esac
+                fi
                 [ -n "$ATTENTION_BACKEND" ] && COMMON_ARGS+=(--attention-backend "$ATTENTION_BACKEND")
                 [ -n "$NUM_GPU_BLOCKS_OVERRIDE" ] && COMMON_ARGS+=(--num-gpu-blocks-override "$NUM_GPU_BLOCKS_OVERRIDE")
                 [ -n "$MAX_NUM_SEQS" ] && COMMON_ARGS+=(--max-num-seqs "$MAX_NUM_SEQS")
+                [ "$ENABLE_EP_WEIGHT_FILTER" = "1" ] && COMMON_ARGS+=(--enable-ep-weight-filter)
                 if [ "$ENABLE_XPROF" = "1" ]; then
                   COMMON_ARGS+=(
                     --profiler-config.profiler torch
@@ -267,7 +694,12 @@ spec:
 
                 if [ "$MODE" = "offload_cluster" ]; then
                   PORT=8400
-                  COMMON_ARGS+=(--port "$PORT" --enable-prefix-caching --enable-chunked-prefill)
+                  COMMON_ARGS+=(--port "$PORT" --enable-chunked-prefill)
+                  if [ "$ENABLE_PREFIX_CACHING" = "1" ]; then
+                    COMMON_ARGS+=(--enable-prefix-caching)
+                  else
+                    COMMON_ARGS+=(--no-enable-prefix-caching)
+                  fi
                   case "$BACKEND" in
                     baseline)
                       ;;
@@ -281,15 +713,20 @@ spec:
                       case "$RESOLVED_METADATA_SERVER" in
                         http://*) wait_tcp "$INIT_IP" 8080 ;;
                       esac
-                      # Divide host DRAM budget across TP ranks so per-pod total matches Raiden's cpu_bytes_to_use.
-                      PER_RANK_SEG_BYTES=$(( HOST_CACHE_GB * 1073741824 / TP_SIZE ))
-                      KV_CFG=$(printf '{"kv_connector":"TPUMooncakeOffloadingConnector","kv_connector_module_path":"vllm_torchtpu.offload.mooncake_connector","kv_role":"kv_both","kv_connector_extra_config":{"master_server_address":"%s:50051","metadata_server":"%s","protocol":"%s","global_segment_size":%d,"local_buffer_size":"%sMB","tent_connections":%s,"transfer_threads":%s,"local_hostname":"%s"}}' \
-                        "$INIT_IP" "$RESOLVED_METADATA_SERVER" "$TENT_PROTOCOL" "$PER_RANK_SEG_BYTES" "$LOCAL_BUFFER_MB" "$TENT_CONNECTIONS" "$TRANSFER_THREADS" "$MY_IP")
+                      HOST_CACHE_BYTES=$(( HOST_CACHE_GB * 1073741824 ))
+                      if [ "$DP_SIZE" -gt 1 ]; then
+                        SEG_FIELD="\"host_segment_size\":${HOST_CACHE_BYTES}"
+                      else
+                        PER_RANK_SEG_BYTES=$(( HOST_CACHE_BYTES / TP_SIZE ))
+                        SEG_FIELD="\"global_segment_size\":${PER_RANK_SEG_BYTES}"
+                      fi
+                      KV_CFG=$(printf '{"kv_connector":"TPUMooncakeOffloadingConnector","kv_connector_module_path":"vllm_torchtpu.offload.mooncake_connector","kv_role":"kv_both","kv_connector_extra_config":{"master_server_address":"%s:50051","metadata_server":"%s","protocol":"%s",%s,"local_buffer_size":"%sMB","tent_connections":%s,"transfer_threads":%s,"local_hostname":"%s"}}' \
+                        "$INIT_IP" "$RESOLVED_METADATA_SERVER" "$TENT_PROTOCOL" "$SEG_FIELD" "$LOCAL_BUFFER_MB" "$TENT_CONNECTIONS" "$TRANSFER_THREADS" "$MY_IP")
                       KV_ARGS=(--kv-transfer-config "$KV_CFG")
                       ;;
                     raiden)
                       wait_tcp "$INIT_IP" 50051
-                      CPU_BYTES=$(( HOST_CACHE_GB * 1073741824 ))
+                      CPU_BYTES=$(( HOST_CACHE_GB * 1073741824 / DP_SIZE ))
                       KV_CFG=$(printf '{"kv_connector":"TPURaidenOffloadingConnector","kv_connector_module_path":"vllm_torchtpu.offload.raiden_connector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use":%d,"raiden_controller_port":27800,"raiden_job_name":"offload-pod-%s","global_registry_address":"%s:50051","store_server_ip":"%s"}}' \
                         "$CPU_BYTES" "$NODE_ID" "$INIT_IP" "$MY_IP")
                       KV_ARGS=(--kv-transfer-config "$KV_CFG")
@@ -299,7 +736,12 @@ spec:
                   esac
                 elif [ "$MODE" = "disagg_1p1d" ]; then
                   PORT=9400
-                  COMMON_ARGS+=(--port "$PORT" --no-enable-prefix-caching --async-scheduling --max-num-batched-tokens 8192)
+                  COMMON_ARGS+=(--port "$PORT" --async-scheduling --max-num-batched-tokens 8192)
+                  if [ "$ENABLE_PREFIX_CACHING" = "1" ]; then
+                    COMMON_ARGS+=(--enable-prefix-caching)
+                  else
+                    COMMON_ARGS+=(--no-enable-prefix-caching)
+                  fi
                   case "$BACKEND" in
                     mooncake)
                       KV_CFG=$(printf '{"kv_connector":"TPUMooncakeConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.mooncake_connector","kv_role":"kv_consumer","kv_connector_extra_config":{"protocol":"%s","tent_connections":%s,"transfer_threads":%s,"local_hostname":"%s"}}' \
@@ -308,8 +750,7 @@ spec:
                       ;;
                     raiden)
                       export TPU_USE_RAIDEN_KV_CACHE_MANAGER=1
-                      export "${RAIDEN_ADMISSION_FLAG}=1"
-                      export VLLM_KV_CACHE_LAYOUT="${VLLM_KV_CACHE_LAYOUT:-HND}"
+                      [ -n "$RAIDEN_ADMISSION_FLAG" ] && export "${RAIDEN_ADMISSION_FLAG}=1"
                       export TPU_RAIDEN_RESHARD_IMPL="${TPU_RAIDEN_RESHARD_IMPL:-store}"
                       export TPU_RAIDEN_ADVERTISE_HOST="$MY_IP"
                       export TPU_RAIDEN_JOB_NAME="decode"
@@ -349,29 +790,38 @@ spec:
                     ROLE_COMPILE_SIZES="$DECODE_COMPILE_SIZES"
                     ROLE_MAX_NUM_BATCHED_TOKENS="$DECODE_MAX_NUM_BATCHED_TOKENS"
                   fi
-                  export VLLM_KV_CACHE_LAYOUT="${VLLM_KV_CACHE_LAYOUT:-HND}"
                   export USE_MOE_SPARSE_CORE="$USE_MOE_SPARSE_CORE_CFG"
                   export TPU_RAGGED_GATHER_REDUCE_IMPL="${TPU_RAGGED_GATHER_REDUCE_IMPL:-fallback}"
                   export TPU_RAGGED_GATHER_IMPL="${TPU_RAGGED_GATHER_IMPL:-fallback}"
                   export VLLM_XLA_CHECK_RECOMPILATION=0
                   export LIBTPU_INIT_ARGS="${LIBTPU_INIT_ARGS:-} --xla_tpu_scoped_vmem_limit_kib=65536"
-                  COMP_CFG=$(printf '{"backend":"vllm_torchtpu.compilation.tpu_compiler.TpuCompilerAdaptor","compile_sizes":[%s],"inductor_compile_config":{"enable_auto_functionalized_v2":false,"size_asserts":false,"alignment_asserts":false,"scalar_asserts":false}}' "$ROLE_COMPILE_SIZES")
                   COMMON_ARGS+=(
                     --port "$PORT"
-                    --trust-remote-code
-                    --enable-expert-parallel
                     --disable-custom-all-reduce
-                    --language-model-only
-                    --no-disable-hybrid-kv-cache-manager
-                    --mamba-cache-mode align
                     --prefix-cache-retention-interval 0
-                    --enable-prefix-caching
                     --no-async-scheduling
                     --enable-prompt-tokens-details
                     --no-enable-log-requests
                     --max-num-batched-tokens "$ROLE_MAX_NUM_BATCHED_TOKENS"
-                    --compilation-config "$COMP_CFG"
                   )
+                  if [ "$ENABLE_PREFIX_CACHING" = "1" ]; then
+                    COMMON_ARGS+=(--enable-prefix-caching)
+                  else
+                    COMMON_ARGS+=(--no-enable-prefix-caching)
+                  fi
+                  case "${ROLE_COMPILE_SIZES,,}" in
+                    ""|none|auto) ;;
+                    *)
+                      COMP_CFG=$(printf '{"backend":"vllm_torchtpu.compilation.tpu_compiler.TpuCompilerAdaptor","compile_sizes":[%s],"inductor_compile_config":{"enable_auto_functionalized_v2":false,"size_asserts":false,"alignment_asserts":false,"scalar_asserts":false}}' "$ROLE_COMPILE_SIZES")
+                      COMMON_ARGS+=(--compilation-config "$COMP_CFG")
+                      ;;
+                  esac
+                  [ "$ENABLE_EXPERT_PARALLEL" = "1" ] && COMMON_ARGS+=(--enable-expert-parallel)
+                  [ "$LANGUAGE_MODEL_ONLY" = "1" ] && COMMON_ARGS+=(--language-model-only)
+                  if [ "$ENABLE_HYBRID_KV_CACHE" = "1" ]; then
+                    COMMON_ARGS+=(--no-disable-hybrid-kv-cache-manager)
+                    [ -n "$MAMBA_CACHE_MODE" ] && COMMON_ARGS+=(--mamba-cache-mode "$MAMBA_CACHE_MODE")
+                  fi
                   case "$BACKEND" in
                     mooncake)
                       wait_tcp "$INIT_IP" 50051
@@ -383,7 +833,13 @@ spec:
                       case "$RESOLVED_METADATA_SERVER" in
                         http://*) wait_tcp "$INIT_IP" 8080 ;;
                       esac
-                      PER_RANK_SEG_BYTES=$(( HOST_CACHE_GB * 1073741824 / TP_SIZE ))
+                      HOST_CACHE_BYTES=$(( HOST_CACHE_GB * 1073741824 ))
+                      if [ "$DP_SIZE" -gt 1 ]; then
+                        SEG_FIELD="\"host_segment_size\":${HOST_CACHE_BYTES}"
+                      else
+                        PER_RANK_SEG_BYTES=$(( HOST_CACHE_BYTES / TP_SIZE ))
+                        SEG_FIELD="\"global_segment_size\":${PER_RANK_SEG_BYTES}"
+                      fi
                       if [ "$KV_ROLE" = "kv_producer" ]; then
                         P2P_EXTRA=$(printf '{"protocol":"%s","ctrl_port":27600,"tent_connections":%s,"transfer_threads":%s,"local_hostname":"%s"}' \
                           "$TENT_PROTOCOL" "$TENT_CONNECTIONS" "$TRANSFER_THREADS" "$MY_IP")
@@ -391,14 +847,14 @@ spec:
                         P2P_EXTRA=$(printf '{"protocol":"%s","tent_connections":%s,"transfer_threads":%s,"local_hostname":"%s"}' \
                           "$TENT_PROTOCOL" "$TENT_CONNECTIONS" "$TRANSFER_THREADS" "$MY_IP")
                       fi
-                      KV_CFG=$(printf '{"kv_connector":"TPUMultiConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector","kv_role":"%s","kv_connector_extra_config":{"connectors":[{"kv_connector":"TPUMooncakeConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.mooncake_connector","kv_role":"%s","kv_connector_extra_config":%s},{"kv_connector":"TPUMooncakeOffloadingConnector","kv_connector_module_path":"vllm_torchtpu.offload.mooncake_connector","kv_role":"kv_both","kv_connector_extra_config":{"master_server_address":"%s:50051","metadata_server":"%s","protocol":"%s","global_segment_size":%d,"local_buffer_size":"%sMB","tent_connections":%s,"transfer_threads":%s,"local_hostname":"%s"}}]}}' \
-                        "$KV_ROLE" "$KV_ROLE" "$P2P_EXTRA" "$INIT_IP" "$RESOLVED_METADATA_SERVER" "$TENT_PROTOCOL" "$PER_RANK_SEG_BYTES" "$LOCAL_BUFFER_MB" "$TENT_CONNECTIONS" "$TRANSFER_THREADS" "$MY_IP")
+                      KV_CFG=$(printf '{"kv_connector":"TPUMultiConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector","kv_role":"%s","kv_connector_extra_config":{"connectors":[{"kv_connector":"TPUMooncakeConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.mooncake_connector","kv_role":"%s","kv_connector_extra_config":%s},{"kv_connector":"TPUMooncakeOffloadingConnector","kv_connector_module_path":"vllm_torchtpu.offload.mooncake_connector","kv_role":"kv_both","kv_connector_extra_config":{"master_server_address":"%s:50051","metadata_server":"%s","protocol":"%s",%s,"local_buffer_size":"%sMB","tent_connections":%s,"transfer_threads":%s,"local_hostname":"%s"}}]}}' \
+                        "$KV_ROLE" "$KV_ROLE" "$P2P_EXTRA" "$INIT_IP" "$RESOLVED_METADATA_SERVER" "$TENT_PROTOCOL" "$SEG_FIELD" "$LOCAL_BUFFER_MB" "$TENT_CONNECTIONS" "$TRANSFER_THREADS" "$MY_IP")
                       KV_ARGS=(--kv-transfer-config "$KV_CFG")
                       ;;
                     raiden_local|raiden_global)
                       export RAIDEN_DISABLE_SINGLETON_WORKER=1
                       export TPU_USE_RAIDEN_KV_CACHE_MANAGER=1
-                      export "${RAIDEN_ADMISSION_FLAG}=1"
+                      [ -n "$RAIDEN_ADMISSION_FLAG" ] && export "${RAIDEN_ADMISSION_FLAG}=1"
                       export TPU_RAIDEN_RESHARD_IMPL="${TPU_RAIDEN_RESHARD_IMPL:-store}"
                       export TPU_RAIDEN_ADVERTISE_HOST="$MY_IP"
                       export TPU_RAIDEN_JOB_NAME="$POD_ROLE"
@@ -412,7 +868,7 @@ spec:
                       export TPU_HMA_MIN_DONE_RECVING_BATCH=1 TPU_HMA_MAX_DONE_RECVING_BATCH=1
                       export TPU_HMA_MAX_INFLIGHT_D2H_SENDS=1 TPU_HMA_MAX_INFLIGHT_PULLS=8
                       export TPU_MAX_HOST_KV_BUFFER_SIZE=64 TPU_P2P_WAIT_PULL_TIMEOUT=600
-                      CPU_BYTES=$(( HOST_CACHE_GB * 1073741824 ))
+                      CPU_BYTES=$(( HOST_CACHE_GB * 1073741824 / DP_SIZE ))
                       if [ "$BACKEND" = "raiden_global" ]; then
                         wait_tcp "$INIT_IP" 50051
                         OFFLOAD_EXTRA=$(printf '{"cpu_bytes_to_use":%d,"raiden_controller_port":%d,"raiden_job_name":"offload-%s-%s","global_registry_address":"%s:50051","store_server_ip":"%s","kv_pool_group":"%s"}' \
@@ -421,8 +877,14 @@ spec:
                         OFFLOAD_EXTRA=$(printf '{"cpu_bytes_to_use":%d,"raiden_controller_port":%d,"raiden_job_name":"offload-%s-%s"}' \
                           "$CPU_BYTES" "$OFFLOAD_CTRL_PORT" "$POD_ROLE" "$ROLE_IDX")
                       fi
-                      KV_CFG=$(printf '{"kv_connector":"TPUMultiConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector","kv_role":"%s","kv_connector_extra_config":{"connectors":[{"kv_connector":"TPURaidenConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_connector","kv_role":"%s","kv_port":14579},{"kv_connector":"TPURaidenOffloadingConnector","kv_connector_module_path":"vllm_torchtpu.offload.raiden_connector","kv_role":"kv_both","kv_connector_extra_config":%s}]}}' \
-                        "$KV_ROLE" "$KV_ROLE" "$OFFLOAD_EXTRA")
+                      if [ "$KV_ROLE" = "kv_producer" ] && [ "$DCP_SIZE" -gt 1 ]; then
+                        RAIDEN_P2P_EXTRA_FIELD=$(printf ',"kv_connector_extra_config":{"destination_decode_context_parallel_size":%d,"destination_cp_kv_cache_interleave_size":%d}' \
+                          "$DCP_SIZE" "$CP_INTERLEAVE_SIZE")
+                      else
+                        RAIDEN_P2P_EXTRA_FIELD=""
+                      fi
+                      KV_CFG=$(printf '{"kv_connector":"TPUMultiConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector","kv_role":"%s","kv_connector_extra_config":{"connectors":[{"kv_connector":"TPURaidenConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_connector","kv_role":"%s","kv_port":14579%s},{"kv_connector":"TPURaidenOffloadingConnector","kv_connector_module_path":"vllm_torchtpu.offload.raiden_connector","kv_role":"kv_both","kv_connector_extra_config":%s}]}}' \
+                        "$KV_ROLE" "$KV_ROLE" "$RAIDEN_P2P_EXTRA_FIELD" "$OFFLOAD_EXTRA")
                       KV_ARGS=(--kv-transfer-config "$KV_CFG")
                       ;;
                     *)
@@ -451,7 +913,60 @@ spec:
                 fi
                 PEER_XPROF_OUT="${CDK_OUTPUT_DIR:-/tmp/torchtpu_vllm_bench}/xprof_peer_${PEER_INDEX:-0}"
                 : >"$LOCAL_PEER_LOG"
-                echo "[peer $NODE_ID] starting vllm serve mode=$MODE backend=$BACKEND role=${POD_ROLE:-peer}-${ROLE_IDX:-${PEER_INDEX:-0}} port=$PORT ip=$MY_IP init=$INIT_IP log=$PEER_LOG xprof=$ENABLE_XPROF"
+                XLA_CACHE_LOCAL=""
+                XLA_CACHE_REMOTE=""
+                XLA_CACHE_SYNC_BACK=0
+                CACHE_ROLE="${POD_ROLE:-peer}"
+                if [ -n "$XLA_CACHE_GCS_DIR_CFG" ] && [ -d /xla-cache ]; then
+                  XLA_CACHE_LOCAL="/tmp/xla_cache/${CACHE_ROLE}"
+                  XLA_CACHE_REMOTE="/xla-cache/${CACHE_ROLE}"
+                  mkdir -p "$XLA_CACHE_LOCAL/xla" "$XLA_CACHE_LOCAL/tier3" "$XLA_CACHE_LOCAL/vllm" "$XLA_CACHE_REMOTE"
+                  copy_xla_cache_parallel "$XLA_CACHE_REMOTE" "$XLA_CACHE_LOCAL" "$XLA_CACHE_SYNC_WORKERS" || true
+                  export VLLM_XLA_CACHE_PATH="$XLA_CACHE_LOCAL/xla"
+                  export TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT="$XLA_CACHE_LOCAL/tier3"
+                  export TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT="$XLA_CACHE_LOCAL/tier3"
+                  export VLLM_CACHE_ROOT="$XLA_CACHE_LOCAL/vllm"
+                  [ "${ROLE_IDX:-${PEER_INDEX:-0}}" -eq 0 ] && XLA_CACHE_SYNC_BACK=1
+                  echo "[peer $NODE_ID] XLA cache hydrated from $XLA_CACHE_REMOTE -> $XLA_CACHE_LOCAL (sync_back=$XLA_CACHE_SYNC_BACK)"
+                elif [ -n "$VLLM_XLA_CACHE_PATH_CFG" ]; then
+                  case "$VLLM_XLA_CACHE_PATH_CFG" in
+                    gs://*)
+                      XLA_CACHE_LOCAL="/tmp/xla_cache/${CACHE_ROLE}"
+                      XLA_CACHE_REMOTE="${VLLM_XLA_CACHE_PATH_CFG%/}/${CACHE_ROLE}"
+                      mkdir -p "$XLA_CACHE_LOCAL/xla" "$XLA_CACHE_LOCAL/tier3" "$XLA_CACHE_LOCAL/vllm"
+                      if command -v gcloud >/dev/null 2>&1; then
+                        gcloud storage rsync -r "$XLA_CACHE_REMOTE" "$XLA_CACHE_LOCAL" 2>/dev/null || true
+                        [ "${ROLE_IDX:-${PEER_INDEX:-0}}" -eq 0 ] && XLA_CACHE_SYNC_BACK=1
+                      fi
+                      export VLLM_XLA_CACHE_PATH="$XLA_CACHE_LOCAL/xla"
+                      export TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT="$XLA_CACHE_LOCAL/tier3"
+                      export TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT="$XLA_CACHE_LOCAL/tier3"
+                      export VLLM_CACHE_ROOT="$XLA_CACHE_LOCAL/vllm"
+                      ;;
+                    *)
+                      XLA_CACHE_LOCAL="${VLLM_XLA_CACHE_PATH_CFG%/}/${CACHE_ROLE}"
+                      mkdir -p "$XLA_CACHE_LOCAL/xla" "$XLA_CACHE_LOCAL/tier3" "$XLA_CACHE_LOCAL/vllm"
+                      export VLLM_XLA_CACHE_PATH="$XLA_CACHE_LOCAL/xla"
+                      export TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT="$XLA_CACHE_LOCAL/tier3"
+                      export TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT="$XLA_CACHE_LOCAL/tier3"
+                      export VLLM_CACHE_ROOT="$XLA_CACHE_LOCAL/vllm"
+                      ;;
+                  esac
+                fi
+                sync_peer_xla_cache() {
+                  [ "$XLA_CACHE_SYNC_BACK" = "1" ] && [ -n "$XLA_CACHE_LOCAL" ] && [ -n "$XLA_CACHE_REMOTE" ] || return 0
+                  case "$XLA_CACHE_REMOTE" in
+                    gs://*)
+                      command -v gcloud >/dev/null 2>&1 && gcloud storage rsync -r "$XLA_CACHE_LOCAL" "$XLA_CACHE_REMOTE" 2>/dev/null || true
+                      ;;
+                    *)
+                      mkdir -p "$XLA_CACHE_REMOTE"
+                      copy_xla_cache_parallel "$XLA_CACHE_LOCAL" "$XLA_CACHE_REMOTE" "$XLA_CACHE_SYNC_WORKERS" || true
+                      ;;
+                  esac
+                  echo "[peer $NODE_ID] synced XLA cache -> $XLA_CACHE_REMOTE"
+                }
+                echo "[peer $NODE_ID] starting vllm serve mode=$MODE backend=$BACKEND role=${POD_ROLE:-peer}-${ROLE_IDX:-${PEER_INDEX:-0}} port=$PORT ip=$MY_IP init=$INIT_IP model=$MODEL_ARG served=$SERVED_MODEL_NAME log=$PEER_LOG xprof=$ENABLE_XPROF"
                 sync_peer_xprof() {
                   local force="${1:-0}"
                   [ "$ENABLE_XPROF" = "1" ] && [ -n "$XPROF_LOCAL_DIR" ] && [ -d "$XPROF_LOCAL_DIR" ] || return 0
@@ -464,7 +979,7 @@ spec:
                   if [ "$force" = "1" ]; then
                     [ "$n_pb" -gt 0 ] || return 0
                   else
-                    [ "$n_pb" -ge "$TP_SIZE" ] && [ "$n_markers" -eq 0 ] || return 0
+                    [ "$n_pb" -ge $(( TP_SIZE * DP_SIZE )) ] && [ "$n_markers" -eq 0 ] || return 0
                   fi
                   python3 -m vllm_torchtpu.tools.merge_xplane "$XPROF_LOCAL_DIR" \
                     -o "$XPROF_LOCAL_DIR/merged_peer_${PEER_INDEX:-0}.xplane.pb" 2>&1 || true
@@ -481,14 +996,21 @@ spec:
                   tick=0
                   stable_polls=0
                   prev_pb=0
+                  xla_synced=0
                   while true; do
+                    if [ "$XLA_CACHE_SYNC_BACK" = "1" ] && [ "$xla_synced" = "0" ]; then
+                      if python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:${PORT}/health', timeout=2)" 2>/dev/null; then
+                        sync_peer_xla_cache
+                        xla_synced=1
+                      fi
+                    fi
                     if [ "$ENABLE_XPROF" = "1" ]; then
                       sleep 3
                       tick=$((tick + 3))
                       if [ ! -f "$PEER_XPROF_OUT/.xprof_synced" ] && [ -d "$XPROF_LOCAL_DIR/plugins/profile" ]; then
                         cur_pb=$(find "$XPROF_LOCAL_DIR/plugins/profile" -type f -name "*.xplane.pb" 2>/dev/null | wc -l)
                         cur_markers=$(find "$XPROF_LOCAL_DIR" -maxdepth 1 -name ".canonical_ts_*" 2>/dev/null | wc -l)
-                        if [ "$cur_pb" -ge "$TP_SIZE" ] && [ "$cur_markers" -eq 0 ]; then
+                        if [ "$cur_pb" -ge $(( TP_SIZE * DP_SIZE )) ] && [ "$cur_markers" -eq 0 ]; then
                           sync_peer_xprof 0
                         elif [ "$cur_pb" -gt 0 ] && [ "$cur_markers" -eq 0 ] && [ "$cur_pb" -eq "$prev_pb" ]; then
                           stable_polls=$((stable_polls + 1))
@@ -509,7 +1031,7 @@ spec:
                 ) &
                 SYNC_PID=$!
                 # shellcheck disable=SC2086
-                vllm serve "${COMMON_ARGS[@]}" "${KV_ARGS[@]}" $VLLM_EXTRA_ARGS \
+                vllm serve "${COMMON_ARGS[@]}" "${KV_ARGS[@]}" $VLLM_EXTRA_ARGS $EXTRA_SERVE_ARGS \
                   >"$LOCAL_PEER_LOG" 2>&1 &
                 VLLM_PID=$!
                 tail -n +1 -F "$LOCAL_PEER_LOG" &
@@ -518,6 +1040,7 @@ spec:
                   kill "$SYNC_PID" "$TAIL_PID" 2>/dev/null || true
                   cp -f "$LOCAL_PEER_LOG" "$PEER_LOG" 2>/dev/null || true
                   sync_peer_xprof 1
+                  sync_peer_xla_cache
                 }
                 trap 'kill -TERM "$VLLM_PID" 2>/dev/null || true; wait "$VLLM_PID" 2>/dev/null || true; flush_peer_log' TERM INT
                 trap flush_peer_log EXIT
@@ -544,6 +1067,14 @@ spec:
         completions: 1
         backoffLimit: 0
         template:
+{{- if or (.XLA_CACHE_GCS_DIR | default "") (and (.MODEL_GCS_DIR | default "") (eq (.MODEL_STAGE_MODE | default "runai_streamer") "gcsfuse_copy")) }}
+          metadata:
+            annotations:
+              gke-gcsfuse/volumes: "true"
+              gke-gcsfuse/cpu-limit: "{{ .GCSFUSE_CPU_LIMIT | default "0" }}"
+              gke-gcsfuse/memory-limit: "{{ .GCSFUSE_MEMORY_LIMIT | default "0" }}"
+              gke-gcsfuse/ephemeral-storage-limit: "{{ .GCSFUSE_EPHEMERAL_LIMIT | default "0" }}"
+{{- end }}
           spec:
             nodeSelector:
               cloud.google.com/gke-tpu-accelerator: "tpu7x"
@@ -560,7 +1091,56 @@ spec:
             - name: huggingface-storage
               emptyDir:
                 medium: Memory
-                sizeLimit: 120Gi
+                sizeLimit: {{ .HF_STORAGE_SIZE | default "120Gi" }}
+{{- if or (and (.MODEL_GCS_DIR | default "") (eq (.MODEL_STAGE_MODE | default "runai_streamer") "gcsfuse_copy")) (and (.MODEL_GCS_URI | default "") (eq (.MODEL_STAGE_MODE | default "runai_streamer") "rsync")) (eq (.MODEL_STORAGE_PVC | default "") "1") }}
+            - name: model-storage
+              ephemeral:
+                volumeClaimTemplate:
+                  spec:
+                    storageClassName: "{{ .MODEL_STORAGE_CLASS | default "dynamic-rwo" }}"
+                    accessModes: [ "ReadWriteOnce" ]
+                    resources:
+                      requests:
+                        storage: "{{ .MODEL_STORAGE_SIZE | default "2Ti" }}"
+{{- end }}
+{{- if and (.MODEL_GCS_DIR | default "") (eq (.MODEL_STAGE_MODE | default "runai_streamer") "gcsfuse_copy") }}
+            - name: model-gcs
+              csi:
+                driver: gcsfuse.csi.storage.gke.io
+                readOnly: true
+                volumeAttributes:
+                  bucketName: "{{ .MODEL_GCS_BUCKET | default "cloud-devkit" }}"
+                  mountOptions: "only-dir={{ .MODEL_GCS_DIR }},implicit-dirs"
+{{- end }}
+{{- if (.XLA_CACHE_GCS_DIR | default "") }}
+            - name: xla-cache
+              csi:
+                driver: gcsfuse.csi.storage.gke.io
+                volumeAttributes:
+                  bucketName: "{{ .XLA_CACHE_GCS_BUCKET | default "cloud-devkit" }}"
+                  mountOptions: "only-dir={{ .XLA_CACHE_GCS_DIR }},implicit-dirs"
+{{- end }}
+{{- if and (.MODEL_GCS_URI | default "") (eq (.MODEL_STAGE_MODE | default "runai_streamer") "rsync") }}
+            initContainers:
+            - name: fetch-weights
+              image: google/cloud-sdk:slim
+              command: ["/bin/bash", "-c"]
+              args:
+              - |
+                set -euo pipefail
+                T0=$(date +%s)
+                echo "STARTUP_MARK rsync_begin $(date -u +%FT%TZ) uri={{ .MODEL_GCS_URI }}"
+                mkdir -p /models/model
+                gcloud storage rsync -r "{{ .MODEL_GCS_URI }}" /models/model
+                echo "STARTUP_MARK rsync_done dt=$(($(date +%s)-T0))s"
+                du -sh /models/model
+              volumeMounts:
+              - name: model-storage
+                mountPath: /models
+              resources:
+                requests: { cpu: "16", memory: "32Gi" }
+                limits: { cpu: "32", memory: "64Gi" }
+{{- end }}
             containers:
             - name: initiator
               image: {{ .IMAGE | default "us-central1-docker.pkg.dev/cloud-ullm-inference-ci-cd/vllm-torchtpu/vllm-torchtpu-prod:nightly-20261129" }}
@@ -575,6 +1155,19 @@ spec:
                 readOnly: true
               - name: huggingface-storage
                 mountPath: /root/.cache/huggingface
+{{- if or (and (.MODEL_GCS_DIR | default "") (eq (.MODEL_STAGE_MODE | default "runai_streamer") "gcsfuse_copy")) (and (.MODEL_GCS_URI | default "") (eq (.MODEL_STAGE_MODE | default "runai_streamer") "rsync")) (eq (.MODEL_STORAGE_PVC | default "") "1") }}
+              - name: model-storage
+                mountPath: /models
+{{- end }}
+{{- if and (.MODEL_GCS_DIR | default "") (eq (.MODEL_STAGE_MODE | default "runai_streamer") "gcsfuse_copy") }}
+              - name: model-gcs
+                mountPath: /model-gcs
+                readOnly: true
+{{- end }}
+{{- if (.XLA_CACHE_GCS_DIR | default "") }}
+              - name: xla-cache
+                mountPath: /xla-cache
+{{- end }}
               env:
               - name: JS_NAME
                 valueFrom:
@@ -587,6 +1180,8 @@ spec:
               - {name: PYTHONHASHSEED, value: "0"}
               - {name: VLLM_ALLOW_LONG_MAX_MODEL_LEN, value: "1"}
               - {name: VLLM_NO_USAGE_STATS, value: "1"}
+              - {name: VLLM_ENGINE_READY_TIMEOUT_S, value: "{{ .VLLM_ENGINE_READY_TIMEOUT_S | default "2700" }}"}
+              - {name: VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS, value: "{{ .VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS | default "1800" }}"}
               - {name: XLA_PYTHON_CLIENT_PREALLOCATE, value: "false"}
               - {name: HF_TOKEN, value: "{{ .HF_TOKEN | default "" }}"}
               command: ["/bin/bash", "-c"]
@@ -628,11 +1223,28 @@ spec:
                 NUM_PREFILL="{{ .NUM_PREFILL | default "1" }}"
                 NUM_DECODE="{{ .NUM_DECODE | default "1" }}"
                 MODEL="{{ .MODEL | default "" }}"
+                MODEL_GCS_URI="{{ .MODEL_GCS_URI | default "" }}"
+                MODEL_GCS_DIR_CFG="{{ .MODEL_GCS_DIR | default "" }}"
+                MODEL_STAGE_MODE="{{ .MODEL_STAGE_MODE | default "" }}"
+                MODEL_COPY_WORKERS="{{ .MODEL_COPY_WORKERS | default "16" }}"
+                RUNAI_STREAMER_MEMORY_LIMIT_CFG="{{ .RUNAI_STREAMER_MEMORY_LIMIT | default "4294967296" }}"
+                RUNAI_STREAMER_CONCURRENCY_CFG="{{ .RUNAI_STREAMER_CONCURRENCY | default "8" }}"
+                SERVED_MODEL_NAME="{{ .SERVED_MODEL_NAME | default "" }}"
+                LOAD_FORMAT="{{ .LOAD_FORMAT | default "" }}"
+                VLLM_XLA_CACHE_PATH_CFG="{{ .VLLM_XLA_CACHE_PATH | default "" }}"
+                XLA_CACHE_GCS_DIR_CFG="{{ .XLA_CACHE_GCS_DIR | default "" }}"
+                XLA_CACHE_SYNC_WORKERS="{{ .XLA_CACHE_SYNC_WORKERS | default "16" }}"
                 TP_SIZE="{{ .TP_SIZE | default "8" }}"
+                DP_SIZE="{{ .DP_SIZE | default "1" }}"
+                DCP_SIZE="{{ .DCP_SIZE | default "" }}"
+                CP_INTERLEAVE_SIZE="{{ .CP_INTERLEAVE_SIZE | default "" }}"
                 MAX_MODEL_LEN="{{ .MAX_MODEL_LEN | default "" }}"
                 GPU_MEM_UTIL="{{ .GPU_MEM_UTIL | default "" }}"
                 KV_CACHE_DTYPE="{{ .KV_CACHE_DTYPE | default "fp8" }}"
+                VLLM_KV_CACHE_LAYOUT_CFG="{{ .VLLM_KV_CACHE_LAYOUT | default "" }}"
                 BLOCK_SIZE="{{ .BLOCK_SIZE | default "" }}"
+                QUANTIZATION="{{ .QUANTIZATION | default "" }}"
+                TRUST_REMOTE_CODE="{{ .TRUST_REMOTE_CODE | default "" }}"
                 HOST_CACHE_GB="{{ .HOST_CACHE_GB | default "" }}"
                 LOCAL_BUFFER_MB="{{ .LOCAL_BUFFER_MB | default "512" }}"
                 TENT_PROTOCOL="{{ .TENT_PROTOCOL | default "hp_tcp" }}"
@@ -648,19 +1260,71 @@ spec:
                 COMPILE_SIZES="{{ .COMPILE_SIZES | default "16384" }}"
                 PREFILL_COMPILE_SIZES="{{ .PREFILL_COMPILE_SIZES | default "" }}"
                 USE_MOE_SPARSE_CORE_CFG="{{ .USE_MOE_SPARSE_CORE | default "0" }}"
+                ENABLE_EXPERT_PARALLEL="{{ .ENABLE_EXPERT_PARALLEL | default "1" }}"
+                ENABLE_EP_WEIGHT_FILTER="{{ .ENABLE_EP_WEIGHT_FILTER | default "0" }}"
+                LANGUAGE_MODEL_ONLY="{{ .LANGUAGE_MODEL_ONLY | default "1" }}"
+                ENABLE_HYBRID_KV_CACHE="{{ .ENABLE_HYBRID_KV_CACHE | default "1" }}"
+                MAMBA_CACHE_MODE="{{ .MAMBA_CACHE_MODE | default "align" }}"
+                ENABLE_PREFIX_CACHING="{{ .ENABLE_PREFIX_CACHING | default "" }}"
                 KV_POOL_GROUP="{{ .KV_POOL_GROUP | default "xpyd-qwen35-pool" }}"
                 ROUTER_POLICY="{{ .ROUTER_POLICY | default "round_robin" }}"
+                PREFILL_ROUTING="{{ .PREFILL_ROUTING | default "round_robin" }}"
+                PREFIX_HASH_CHARS="{{ .PREFIX_HASH_CHARS | default "8192" }}"
                 DECODE_ROUTING="{{ .DECODE_ROUTING | default "round_robin" }}"
-                RAIDEN_ADMISSION_FLAG="{{ .RAIDEN_ADMISSION_FLAG | default "TPU_RAIDEN_QWEN35_ADMISSION" }}"
+                RAIDEN_ADMISSION="{{ .RAIDEN_ADMISSION | default "" }}"
+                RAIDEN_ADMISSION_FLAG="{{ .RAIDEN_ADMISSION_FLAG | default "" }}"
+                TPU_RAIDEN_POOL_STAGING_LEASES_CFG="{{ .TPU_RAIDEN_POOL_STAGING_LEASES | default "" }}"
+                TPU_RAIDEN_POOL_STAGING_BUDGET_MB_CFG="{{ .TPU_RAIDEN_POOL_STAGING_BUDGET_MB | default "" }}"
+                TPU_PREMAPPED_BUFFER_SIZE_CFG="{{ .TPU_PREMAPPED_BUFFER_SIZE | default "" }}"
+                TPU_PREMAPPED_BUFFER_THRESHOLD_CFG="{{ .TPU_PREMAPPED_BUFFER_TRANSFER_THRESHOLD_BYTES | default "" }}"
+                NEW_MODEL_DESIGN_CFG="{{ .NEW_MODEL_DESIGN | default "" }}"
+                MODEL_IMPL_TYPE_CFG="{{ .MODEL_IMPL_TYPE | default "" }}"
+                MOE_REQUANTIZE_WEIGHT_DTYPE_CFG="{{ .MOE_REQUANTIZE_WEIGHT_DTYPE | default "" }}"
+                MOE_REQUANTIZE_BLOCK_SIZE_CFG="{{ .MOE_REQUANTIZE_BLOCK_SIZE | default "" }}"
+                TPU_ROPE_CACHE_ROW_MAJOR_CFG="{{ .TPU_ROPE_CACHE_ROW_MAJOR | default "" }}"
+                TPU_MOE_HASH_TABLE_ROW_MAJOR_CFG="{{ .TPU_MOE_HASH_TABLE_ROW_MAJOR | default "" }}"
+                TORCHINDUCTOR_AUTOGRAD_CACHE_CFG="{{ .TORCHINDUCTOR_AUTOGRAD_CACHE | default "" }}"
+                VLLM_USE_BREAKABLE_CUDAGRAPH_CFG="{{ .VLLM_USE_BREAKABLE_CUDAGRAPH | default "" }}"
+                VLLM_USE_AOT_COMPILE_CFG="{{ .VLLM_USE_AOT_COMPILE | default "" }}"
+                SKIP_JAX_PRECOMPILE_CFG="{{ .SKIP_JAX_PRECOMPILE | default "" }}"
+                TRANSFORMERS_PIN="{{ .TRANSFORMERS_PIN | default "" }}"
                 CHECK_COHERENCE="{{ .CHECK_COHERENCE | default "" }}"
                 COHERENCE_PREFIX_TOKENS="{{ .COHERENCE_PREFIX_TOKENS | default "4096" }}"
                 ENABLE_XPROF="{{ .ENABLE_XPROF | default "0" }}"
                 XPROF_START_DELAY_S="{{ .XPROF_START_DELAY_S | default "4.0" }}"
                 XPROF_DURATION_S="{{ .XPROF_DURATION_S | default "4.0" }}"
+                WAIT_HEALTH_TIMEOUT_S="{{ .WAIT_HEALTH_TIMEOUT_S | default "2700" }}"
+                WORKLOAD_DRIVER="{{ .WORKLOAD_DRIVER | default "serve_bench" }}"
+                AGENTIC_ARGS="{{ .AGENTIC_ARGS | default "" }}"
                 SCENARIOS="{{ .SCENARIOS | default "" }}"
+                PREFIX_ORDER="{{ .PREFIX_ORDER | default "" }}"
+                NUM_PREFIXES="{{ .NUM_PREFIXES | default "" }}"
+                PREFIX_TOKENS="{{ .PREFIX_TOKENS | default "" }}"
+                SUFFIX_TOKENS="{{ .SUFFIX_TOKENS | default "128" }}"
+                OUTPUT_TOKENS="{{ .OUTPUT_TOKENS | default "128" }}"
+                NUM_PROMPTS="{{ .NUM_PROMPTS | default "" }}"
+                MAX_CONCURRENCY="{{ .MAX_CONCURRENCY | default "" }}"
                 QPS="{{ .QPS | default "" }}"
+                QPS_SWEEP="{{ .QPS_SWEEP | default "" }}"
+                PROMPTS_PER_QPS="{{ .PROMPTS_PER_QPS | default "" }}"
+                TTFT_SLO_MS="{{ .TTFT_SLO_MS | default "2000" }}"
+                TPOT_SLO_MS="{{ .TPOT_SLO_MS | default "50" }}"
                 VLLM_EXTRA_ARGS="{{ .VLLM_EXTRA_ARGS | default "" }}"
+                EXTRA_SERVE_ARGS="{{ .EXTRA_SERVE_ARGS | default "" }}"
                 BENCH_ARGS="{{ .BENCH_ARGS | default "" }}"
+                MODEL_EXPLICIT="$MODEL"
+                if [ -n "$RAIDEN_ADMISSION" ]; then
+                  case "${RAIDEN_ADMISSION,,}" in
+                    qwen35) RAIDEN_ADMISSION_FLAG="TPU_RAIDEN_QWEN35_ADMISSION" ;;
+                    glm|glm52) RAIDEN_ADMISSION_FLAG="TPU_RAIDEN_GLM_ADMISSION" ;;
+                    dsv4) RAIDEN_ADMISSION_FLAG="TPU_RAIDEN_DSV4_ADMISSION" ;;
+                    kimik3) RAIDEN_ADMISSION_FLAG="TPU_RAIDEN_KIMIK3_ADMISSION" ;;
+                    none) RAIDEN_ADMISSION_FLAG="" ;;
+                    *) echo "[initiator] Unknown RAIDEN_ADMISSION=$RAIDEN_ADMISSION" >&2; exit 1 ;;
+                  esac
+                elif [ -z "$RAIDEN_ADMISSION_FLAG" ]; then
+                  RAIDEN_ADMISSION_FLAG="TPU_RAIDEN_QWEN35_ADMISSION"
+                fi
 
                 if [ "$MODE" = "xpyd_multi" ]; then
                   EXPECTED_PEERS=$(( NUM_PREFILL + NUM_DECODE - 1 ))
@@ -676,6 +1340,8 @@ spec:
                   [ -z "$ATTENTION_BACKEND" ] && ATTENTION_BACKEND="CUSTOM"
                   [ -z "$NUM_GPU_BLOCKS_OVERRIDE" ] && NUM_GPU_BLOCKS_OVERRIDE="128"
                   [ -z "$MAX_NUM_SEQS" ] && MAX_NUM_SEQS="16"
+                  [ -z "$TRUST_REMOTE_CODE" ] && TRUST_REMOTE_CODE="1"
+                  [ -z "$ENABLE_PREFIX_CACHING" ] && ENABLE_PREFIX_CACHING="1"
                   [ -z "$PREFILL_COMPILE_SIZES" ] && PREFILL_COMPILE_SIZES="$COMPILE_SIZES"
                   [ -z "$PREFILL_MAX_NUM_BATCHED_TOKENS" ] && PREFILL_MAX_NUM_BATCHED_TOKENS="$MAX_NUM_BATCHED_TOKENS"
                   [ -z "$CHECK_COHERENCE" ] && CHECK_COHERENCE="1"
@@ -686,11 +1352,272 @@ spec:
                   [ -z "$GPU_MEM_UTIL" ] && GPU_MEM_UTIL="0.70"
                   [ -z "$BLOCK_SIZE" ] && BLOCK_SIZE="128"
                   [ -z "$HOST_CACHE_GB" ] && HOST_CACHE_GB="32"
+                  [ -z "$TRUST_REMOTE_CODE" ] && TRUST_REMOTE_CODE="0"
+                  if [ -z "$ENABLE_PREFIX_CACHING" ]; then
+                    ENABLE_PREFIX_CACHING=$([ "$MODE" = "disagg_1p1d" ] && echo "0" || echo "1")
+                  fi
                   [ -z "$CHECK_COHERENCE" ] && CHECK_COHERENCE="0"
                   [ -z "$QPS" ] && QPS="2.0"
                 fi
+                case "${NUM_GPU_BLOCKS_OVERRIDE,,}" in
+                  ""|auto|none|0) NUM_GPU_BLOCKS_OVERRIDE="" ;;
+                esac
+                case "${BLOCK_SIZE,,}" in
+                  ""|auto|none|0) BLOCK_SIZE="" ;;
+                esac
+                case "${ATTENTION_BACKEND,,}" in
+                  ""|auto|none) ATTENTION_BACKEND="" ;;
+                esac
+                case "${MAMBA_CACHE_MODE,,}" in
+                  ""|none) MAMBA_CACHE_MODE="" ;;
+                esac
+                case "${DCP_SIZE,,}" in
+                  ""|none|auto|0|1) DCP_SIZE="1" ;;
+                esac
+                case "${CP_INTERLEAVE_SIZE,,}" in
+                  ""|none|auto) CP_INTERLEAVE_SIZE="" ;;
+                esac
+                if [ "$DCP_SIZE" -gt 1 ] && [ -z "$CP_INTERLEAVE_SIZE" ]; then
+                  CP_INTERLEAVE_SIZE="4"
+                fi
+                case "${VLLM_KV_CACHE_LAYOUT_CFG,,}" in
+                  none|auto) unset VLLM_KV_CACHE_LAYOUT ;;
+                  "")
+                    if [ "${ATTENTION_BACKEND^^}" = "CUSTOM" ]; then
+                      export VLLM_KV_CACHE_LAYOUT="HND"
+                    else
+                      unset VLLM_KV_CACHE_LAYOUT
+                    fi
+                    ;;
+                  *) export VLLM_KV_CACHE_LAYOUT="$VLLM_KV_CACHE_LAYOUT_CFG" ;;
+                esac
 
-                export TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL="$UNIFIED_BLOCK_POOL"
+                copy_xla_cache_parallel() {
+                  local src="$1" dst="$2" workers="${3:-16}" strict="${4:-0}" tag="${5:-xla_cache_copy}"
+                  [ -d "$src" ] || return 0
+                  mkdir -p "$dst"
+                  python3 - "$src" "$dst" "$workers" "$strict" "$tag" <<'PY'
+                import concurrent.futures, os, sys, time
+
+                src_root, dst_root = sys.argv[1], sys.argv[2]
+                workers = max(1, int(sys.argv[3]))
+                strict = int(sys.argv[4]) != 0
+                tag = sys.argv[5]
+                t0 = time.monotonic()
+                dirs, tasks = [], []
+                for root, _, files in os.walk(src_root):
+                    rel_dir = os.path.relpath(root, src_root)
+                    dst_dir = dst_root if rel_dir == "." else os.path.join(dst_root, rel_dir)
+                    dirs.append(dst_dir)
+                    for name in files:
+                        sp = os.path.join(root, name)
+                        dp = os.path.join(dst_dir, name)
+                        is_link = os.path.islink(sp)
+                        size = 0
+                        if not is_link:
+                            try:
+                                size = os.path.getsize(sp)
+                            except OSError:
+                                size = 0
+                        tasks.append((size, sp, dp, is_link))
+                for d in dirs:
+                    try:
+                        os.makedirs(d, exist_ok=True)
+                    except OSError:
+                        pass
+                tasks.sort(key=lambda t: t[0], reverse=True)
+                CHUNK = 4 * 1024 * 1024
+
+                def copy_one(item):
+                    _, sp, dp, is_link = item
+                    if os.path.lexists(dp):
+                        return (0, 1, 0, 0)
+                    if is_link:
+                        try:
+                            os.symlink(os.readlink(sp), dp)
+                            return (1, 0, 0, 0)
+                        except FileExistsError:
+                            return (0, 1, 0, 0)
+                        except FileNotFoundError:
+                            return (0, 0, 1, 0) if strict else (0, 1, 0, 0)
+                        except OSError:
+                            return (0, 0, 1, 0)
+                    for attempt in range(3):
+                        nbytes = 0
+                        created = False
+                        try:
+                            with open(sp, "rb") as rf:
+                                with open(dp, "xb") as wf:
+                                    created = True
+                                    while True:
+                                        buf = rf.read(CHUNK)
+                                        if not buf:
+                                            break
+                                        wf.write(buf)
+                                        nbytes += len(buf)
+                            return (1, 0, 0, nbytes)
+                        except FileExistsError:
+                            return (0, 1, 0, 0)
+                        except OSError as exc:
+                            if created:
+                                try:
+                                    os.unlink(dp)
+                                except OSError:
+                                    pass
+                            if isinstance(exc, FileNotFoundError) and not strict:
+                                return (0, 1, 0, 0)
+                            if attempt < 2:
+                                time.sleep(2 * (attempt + 1))
+                                continue
+                            return (0, 0, 1, 0)
+                    return (0, 0, 1, 0)
+
+                copied = skipped = errors = total_bytes = 0
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+                    for c, s, e, b in ex.map(copy_one, tasks):
+                        copied += c
+                        skipped += s
+                        errors += e
+                        total_bytes += b
+                dt = max(time.monotonic() - t0, 1e-6)
+                mib = total_bytes / (1024 * 1024)
+                print(
+                    f"{tag} src={src_root} dst={dst_root} workers={workers} "
+                    f"copied={copied} skipped={skipped} errors={errors} "
+                    f"mib={mib:.1f} elapsed_s={dt:.2f} rate_mibs={mib / dt:.1f}",
+                    flush=True,
+                )
+                if strict and errors > 0:
+                    sys.exit(1)
+                PY
+                }
+
+                MODEL_ARG="$MODEL"
+                TOKENIZER_PATH="$MODEL"
+                RUNAI_LOADER_EXTRA_CONFIG=""
+                if [ -n "$MODEL_GCS_URI" ] || [ -n "$MODEL_GCS_DIR_CFG" ]; then
+                  if [ -z "$SERVED_MODEL_NAME" ]; then
+                    if [ -n "$MODEL_EXPLICIT" ]; then
+                      SERVED_MODEL_NAME="$MODEL_EXPLICIT"
+                    elif [ -n "$MODEL_GCS_URI" ]; then
+                      SERVED_MODEL_NAME=$(basename "${MODEL_GCS_URI%/}")
+                      MODEL="$SERVED_MODEL_NAME"
+                      TOKENIZER_PATH="$MODEL"
+                    else
+                      SERVED_MODEL_NAME=$(basename "${MODEL_GCS_DIR_CFG%/}")
+                      MODEL="$SERVED_MODEL_NAME"
+                      TOKENIZER_PATH="$MODEL"
+                    fi
+                  fi
+                  if [ -z "$MODEL_STAGE_MODE" ]; then
+                    if [ -n "$MODEL_GCS_DIR_CFG" ] && [ -z "$MODEL_GCS_URI" ]; then
+                      MODEL_STAGE_MODE="gcsfuse_copy"
+                    else
+                      MODEL_STAGE_MODE="runai_streamer"
+                    fi
+                  fi
+                  if [ "$MODEL_STAGE_MODE" = "gcsfuse_copy" ]; then
+                    MODEL_ARG="/models/model"
+                    if [ ! -d /model-gcs ]; then
+                      echo "[initiator] ERROR: MODEL_STAGE_MODE=gcsfuse_copy requires /model-gcs mount (pass MODEL_GCS_DIR or use run_torchtpu_vllm_bench.sh)" >&2
+                      exit 1
+                    fi
+                    STAGE_T0=$(date +%s)
+                    echo "STARTUP_MARK model_stage_begin $(date -u +%FT%TZ) role=initiator mode=gcsfuse_copy src=/model-gcs dst=$MODEL_ARG workers=$MODEL_COPY_WORKERS"
+                    mkdir -p "$MODEL_ARG"
+                    copy_xla_cache_parallel /model-gcs "$MODEL_ARG" "$MODEL_COPY_WORKERS" 1 model_stage_copy
+                    if [ ! -s "$MODEL_ARG/config.json" ]; then
+                      echo "[initiator] ERROR: staged model missing $MODEL_ARG/config.json" >&2
+                      exit 1
+                    fi
+                    STAGE_DT=$(( $(date +%s) - STAGE_T0 ))
+                    echo "STARTUP_MARK model_stage_done $(date -u +%FT%TZ) role=initiator mode=gcsfuse_copy dt=${STAGE_DT}s size=$(du -sh "$MODEL_ARG" | awk '{print $1}')"
+                    TOKENIZER_PATH="$MODEL_ARG"
+                  elif [ "$MODEL_STAGE_MODE" = "rsync" ]; then
+                    MODEL_ARG="/models/model"
+                    if [ ! -d "$MODEL_ARG" ] || [ -z "$(ls -A "$MODEL_ARG" 2>/dev/null)" ]; then
+                      mkdir -p "$MODEL_ARG"
+                      gcloud storage rsync -r "$MODEL_GCS_URI" "$MODEL_ARG"
+                    fi
+                    TOKENIZER_PATH="$MODEL_ARG"
+                  elif [ "$MODEL_STAGE_MODE" = "runai_streamer" ]; then
+                    if [ -z "$MODEL_GCS_URI" ]; then
+                      echo "[initiator] ERROR: MODEL_STAGE_MODE=runai_streamer requires MODEL_GCS_URI=gs://..." >&2
+                      exit 1
+                    fi
+                    if ! python3 -c "import runai_model_streamer, runai_model_streamer_gcs, humanize; from google.cloud import storage" 2>/dev/null; then
+                      echo "[initiator] installing runai-model-streamer (+gcs)..."
+                      if [ -d "$B/runai-wheels" ] && ls "$B/runai-wheels"/*.whl >/dev/null 2>&1; then
+                        {
+                          python3 -m pip install -q --no-cache-dir --no-index --find-links "$B/runai-wheels" --no-deps runai-model-streamer runai-model-streamer-gcs \
+                          && python3 -m pip install -q --no-cache-dir --no-index --find-links "$B/runai-wheels" --upgrade-strategy only-if-needed humanize google-cloud-storage google-auth
+                        } || python3 -m pip install -q --no-cache-dir "runai-model-streamer>=0.17" "runai-model-streamer-gcs>=0.17"
+                      else
+                        python3 -m pip install -q --no-cache-dir "runai-model-streamer>=0.17" "runai-model-streamer-gcs>=0.17"
+                      fi
+                      python3 -c "import runai_model_streamer, runai_model_streamer_gcs, humanize; from google.cloud import storage"
+                    fi
+                    MODEL_ARG="$MODEL_GCS_URI"
+                    [ -z "$LOAD_FORMAT" ] && LOAD_FORMAT="runai_streamer"
+                    export RUNAI_STREAMER_MEMORY_LIMIT="$RUNAI_STREAMER_MEMORY_LIMIT_CFG"
+                    export RUNAI_STREAMER_CONCURRENCY="$RUNAI_STREAMER_CONCURRENCY_CFG"
+                    RUNAI_LOADER_EXTRA_CONFIG="{\"memory_limit\":${RUNAI_STREAMER_MEMORY_LIMIT_CFG},\"concurrency\":${RUNAI_STREAMER_CONCURRENCY_CFG}}"
+                    case " $VLLM_EXTRA_ARGS $EXTRA_SERVE_ARGS " in
+                      *"--safetensors-load-strategy"*)
+                        echo "[initiator] note: --safetensors-load-strategy is ignored under --load-format runai_streamer" ;;
+                    esac
+                    rm -f /tmp/prewarm_model_dir.txt
+                    STAGE_T0=$(date +%s)
+                    python3 - "$MODEL_GCS_URI" /tmp/prewarm_model_dir.txt <<'PYWARM' || true
+                import os, sys
+                try:
+                    from vllm.transformers_utils.runai_utils import ObjectStorageModel
+                    url, out_file = sys.argv[1], sys.argv[2]
+                    m = ObjectStorageModel(url)
+                    m.pull_files(url, allow_pattern=["*.model", "*.py", "*.json"])
+                    m.pull_files(url, ignore_pattern=["*.pt", "*.safetensors", "*.bin", "*.tensors", "*.pth"])
+                    with open(out_file, "w", encoding="utf-8") as f:
+                        f.write(str(m.dir).strip())
+                    print("[initiator] prewarmed metadata:", m.dir, flush=True)
+                except Exception as exc:
+                    print(f"[initiator] metadata prewarm skipped: {exc}", file=sys.stderr, flush=True)
+                PYWARM
+                    PREWARM_DIR=$(cat /tmp/prewarm_model_dir.txt 2>/dev/null || true)
+                    if [ -n "$PREWARM_DIR" ] && [ -d "$PREWARM_DIR" ]; then
+                      TOKENIZER_PATH="$PREWARM_DIR"
+                      echo "[initiator] prewarmed metadata/tokenizer dir: $TOKENIZER_PATH"
+                    fi
+                    echo "STARTUP_MARK model_stage_done $(date -u +%FT%TZ) role=initiator mode=runai_streamer dt=$(( $(date +%s) - STAGE_T0 ))s"
+                  else
+                    echo "[initiator] Unknown MODEL_STAGE_MODE=$MODEL_STAGE_MODE" >&2; exit 1
+                  fi
+                fi
+                [ -z "$SERVED_MODEL_NAME" ] && SERVED_MODEL_NAME="$MODEL"
+
+                case "${UNIFIED_BLOCK_POOL,,}" in
+                  ""|none) unset TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL ;;
+                  *) export TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL="$UNIFIED_BLOCK_POOL" ;;
+                esac
+                [ -n "$NEW_MODEL_DESIGN_CFG" ] && export NEW_MODEL_DESIGN="$NEW_MODEL_DESIGN_CFG"
+                [ -n "$MODEL_IMPL_TYPE_CFG" ] && export MODEL_IMPL_TYPE="$MODEL_IMPL_TYPE_CFG"
+                [ -n "$MOE_REQUANTIZE_WEIGHT_DTYPE_CFG" ] && export MOE_REQUANTIZE_WEIGHT_DTYPE="$MOE_REQUANTIZE_WEIGHT_DTYPE_CFG"
+                [ -n "$MOE_REQUANTIZE_BLOCK_SIZE_CFG" ] && export MOE_REQUANTIZE_BLOCK_SIZE="$MOE_REQUANTIZE_BLOCK_SIZE_CFG"
+                [ -n "$TPU_ROPE_CACHE_ROW_MAJOR_CFG" ] && export TPU_ROPE_CACHE_ROW_MAJOR="$TPU_ROPE_CACHE_ROW_MAJOR_CFG"
+                [ -n "$TPU_MOE_HASH_TABLE_ROW_MAJOR_CFG" ] && export TPU_MOE_HASH_TABLE_ROW_MAJOR="$TPU_MOE_HASH_TABLE_ROW_MAJOR_CFG"
+                [ -n "$TORCHINDUCTOR_AUTOGRAD_CACHE_CFG" ] && export TORCHINDUCTOR_AUTOGRAD_CACHE="$TORCHINDUCTOR_AUTOGRAD_CACHE_CFG"
+                [ -n "$VLLM_USE_BREAKABLE_CUDAGRAPH_CFG" ] && export VLLM_USE_BREAKABLE_CUDAGRAPH="$VLLM_USE_BREAKABLE_CUDAGRAPH_CFG"
+                [ -n "$VLLM_USE_AOT_COMPILE_CFG" ] && export VLLM_USE_AOT_COMPILE="$VLLM_USE_AOT_COMPILE_CFG"
+                [ -n "$SKIP_JAX_PRECOMPILE_CFG" ] && export SKIP_JAX_PRECOMPILE="$SKIP_JAX_PRECOMPILE_CFG"
+                [ -n "$TPU_RAIDEN_POOL_STAGING_LEASES_CFG" ] && export TPU_RAIDEN_POOL_STAGING_LEASES="$TPU_RAIDEN_POOL_STAGING_LEASES_CFG"
+                [ -n "$TPU_RAIDEN_POOL_STAGING_BUDGET_MB_CFG" ] && export TPU_RAIDEN_POOL_STAGING_BUDGET_MB="$TPU_RAIDEN_POOL_STAGING_BUDGET_MB_CFG"
+                [ -n "$TPU_PREMAPPED_BUFFER_SIZE_CFG" ] && export TPU_PREMAPPED_BUFFER_SIZE="$TPU_PREMAPPED_BUFFER_SIZE_CFG"
+                [ -n "$TPU_PREMAPPED_BUFFER_THRESHOLD_CFG" ] && export TPU_PREMAPPED_BUFFER_TRANSFER_THRESHOLD_BYTES="$TPU_PREMAPPED_BUFFER_THRESHOLD_CFG"
+                if [ -n "$TRANSFORMERS_PIN" ]; then
+                  if ! python3 -c "import sys, transformers; parts = lambda v: tuple(int(x) for x in v.split('.')[:3] if x.isdigit()); sys.exit(0 if parts(transformers.__version__) >= parts(sys.argv[1]) else 1)" "$TRANSFORMERS_PIN" 2>/dev/null; then
+                    echo "[initiator] installing transformers==$TRANSFORMERS_PIN"
+                    pip install -q -U "transformers==$TRANSFORMERS_PIN" || pip install -q --force-reinstall "transformers==$TRANSFORMERS_PIN"
+                  fi
+                fi
                 XPROF_LOCAL_DIR=""
                 if [ "$ENABLE_XPROF" = "1" ]; then
                   unset USE_PHASED_PROFILER
@@ -730,6 +1657,7 @@ spec:
                     kill "$pid" 2>/dev/null || true
                   done
                   wait 2>/dev/null || true
+                  declare -F sync_init_xla_cache >/dev/null && sync_init_xla_cache || true
                 }
                 trap cleanup EXIT
 
@@ -750,12 +1678,12 @@ spec:
 
                 wait_health() {
                   local url="$1" watch_pid="${2:-}" log_file="${3:-}"
-                  echo "[initiator] waiting for $url ..."
-                  python3 - "$url" "$watch_pid" "$log_file" <<'PY'
+                  echo "[initiator] waiting for $url (timeout=${WAIT_HEALTH_TIMEOUT_S}s)..."
+                  python3 - "$url" "$watch_pid" "$log_file" "$WAIT_HEALTH_TIMEOUT_S" <<'PY'
                 import os, sys, time, urllib.request
-                url, pid_s, logf = sys.argv[1], sys.argv[2], sys.argv[3]
+                url, pid_s, logf, timeout_s = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
                 watch_pid = int(pid_s) if pid_s else 0
-                for i in range(1800):
+                for i in range(timeout_s):
                     if watch_pid:
                         dead = False
                         try:
@@ -826,21 +1754,93 @@ spec:
                 fi
 
                 # 2. Start local vLLM-TorchTPU engine (pod 0 / prefiller) on :8400.
+                XLA_CACHE_LOCAL=""
+                XLA_CACHE_REMOTE=""
+                XLA_CACHE_SYNC_BACK=0
+                CACHE_ROLE=$([ "$MODE" = "offload_cluster" ] && echo "offload" || echo "prefill")
+                if [ -n "$XLA_CACHE_GCS_DIR_CFG" ] && [ -d /xla-cache ]; then
+                  XLA_CACHE_LOCAL="/tmp/xla_cache/${CACHE_ROLE}"
+                  XLA_CACHE_REMOTE="/xla-cache/${CACHE_ROLE}"
+                  mkdir -p "$XLA_CACHE_LOCAL/xla" "$XLA_CACHE_LOCAL/tier3" "$XLA_CACHE_LOCAL/vllm" "$XLA_CACHE_REMOTE"
+                  copy_xla_cache_parallel "$XLA_CACHE_REMOTE" "$XLA_CACHE_LOCAL" "$XLA_CACHE_SYNC_WORKERS" || true
+                  export VLLM_XLA_CACHE_PATH="$XLA_CACHE_LOCAL/xla"
+                  export TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT="$XLA_CACHE_LOCAL/tier3"
+                  export TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT="$XLA_CACHE_LOCAL/tier3"
+                  export VLLM_CACHE_ROOT="$XLA_CACHE_LOCAL/vllm"
+                  XLA_CACHE_SYNC_BACK=1
+                  echo "[initiator] XLA cache hydrated from $XLA_CACHE_REMOTE -> $XLA_CACHE_LOCAL"
+                elif [ -n "$VLLM_XLA_CACHE_PATH_CFG" ]; then
+                  case "$VLLM_XLA_CACHE_PATH_CFG" in
+                    gs://*)
+                      XLA_CACHE_LOCAL="/tmp/xla_cache/${CACHE_ROLE}"
+                      XLA_CACHE_REMOTE="${VLLM_XLA_CACHE_PATH_CFG%/}/${CACHE_ROLE}"
+                      mkdir -p "$XLA_CACHE_LOCAL/xla" "$XLA_CACHE_LOCAL/tier3" "$XLA_CACHE_LOCAL/vllm"
+                      if command -v gcloud >/dev/null 2>&1; then
+                        gcloud storage rsync -r "$XLA_CACHE_REMOTE" "$XLA_CACHE_LOCAL" 2>/dev/null || true
+                        XLA_CACHE_SYNC_BACK=1
+                      fi
+                      export VLLM_XLA_CACHE_PATH="$XLA_CACHE_LOCAL/xla"
+                      export TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT="$XLA_CACHE_LOCAL/tier3"
+                      export TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT="$XLA_CACHE_LOCAL/tier3"
+                      export VLLM_CACHE_ROOT="$XLA_CACHE_LOCAL/vllm"
+                      ;;
+                    *)
+                      XLA_CACHE_LOCAL="${VLLM_XLA_CACHE_PATH_CFG%/}/${CACHE_ROLE}"
+                      mkdir -p "$XLA_CACHE_LOCAL/xla" "$XLA_CACHE_LOCAL/tier3" "$XLA_CACHE_LOCAL/vllm"
+                      export VLLM_XLA_CACHE_PATH="$XLA_CACHE_LOCAL/xla"
+                      export TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT="$XLA_CACHE_LOCAL/tier3"
+                      export TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT="$XLA_CACHE_LOCAL/tier3"
+                      export VLLM_CACHE_ROOT="$XLA_CACHE_LOCAL/vllm"
+                      ;;
+                  esac
+                fi
+                sync_init_xla_cache() {
+                  [ "$XLA_CACHE_SYNC_BACK" = "1" ] && [ -n "$XLA_CACHE_LOCAL" ] && [ -n "$XLA_CACHE_REMOTE" ] || return 0
+                  case "$XLA_CACHE_REMOTE" in
+                    gs://*)
+                      command -v gcloud >/dev/null 2>&1 && gcloud storage rsync -r "$XLA_CACHE_LOCAL" "$XLA_CACHE_REMOTE" 2>/dev/null || true
+                      ;;
+                    *)
+                      mkdir -p "$XLA_CACHE_REMOTE"
+                      copy_xla_cache_parallel "$XLA_CACHE_LOCAL" "$XLA_CACHE_REMOTE" "$XLA_CACHE_SYNC_WORKERS" || true
+                      ;;
+                  esac
+                  echo "[initiator] synced XLA cache -> $XLA_CACHE_REMOTE"
+                }
+
                 KV_ARGS=()
                 COMMON_ARGS=(
-                  --model "$MODEL"
+                  --model "$MODEL_ARG"
                   --host 0.0.0.0
                   --port 8400
                   --tensor-parallel-size "$TP_SIZE"
                   --max-model-len "$MAX_MODEL_LEN"
                   --gpu-memory-utilization "$GPU_MEM_UTIL"
                   --kv-cache-dtype "$KV_CACHE_DTYPE"
-                  --block-size "$BLOCK_SIZE"
                   --seed 42
                 )
+                if [ "$DP_SIZE" -gt 1 ]; then
+                  COMMON_ARGS+=(--data-parallel-size "$DP_SIZE" --data-parallel-size-local "$DP_SIZE" --api-server-count 1)
+                fi
+                if [ "$DCP_SIZE" -gt 1 ]; then
+                  COMMON_ARGS+=(--decode-context-parallel-size "$DCP_SIZE")
+                fi
+                [ -n "$CP_INTERLEAVE_SIZE" ] && COMMON_ARGS+=(--cp-kv-cache-interleave-size "$CP_INTERLEAVE_SIZE")
+                [ -n "$BLOCK_SIZE" ] && COMMON_ARGS+=(--block-size "$BLOCK_SIZE")
+                [ -n "$QUANTIZATION" ] && COMMON_ARGS+=(--quantization "$QUANTIZATION")
+                [ "$TRUST_REMOTE_CODE" = "1" ] && COMMON_ARGS+=(--trust-remote-code)
+                [ -n "$SERVED_MODEL_NAME" ] && [ "$SERVED_MODEL_NAME" != "$MODEL_ARG" ] && COMMON_ARGS+=(--served-model-name "$SERVED_MODEL_NAME")
+                [ -n "$LOAD_FORMAT" ] && COMMON_ARGS+=(--load-format "$LOAD_FORMAT")
+                if [ -n "$RUNAI_LOADER_EXTRA_CONFIG" ]; then
+                  case " $VLLM_EXTRA_ARGS $EXTRA_SERVE_ARGS " in
+                    *"--model-loader-extra-config"*) ;;
+                    *) COMMON_ARGS+=(--model-loader-extra-config "$RUNAI_LOADER_EXTRA_CONFIG") ;;
+                  esac
+                fi
                 [ -n "$ATTENTION_BACKEND" ] && COMMON_ARGS+=(--attention-backend "$ATTENTION_BACKEND")
                 [ -n "$NUM_GPU_BLOCKS_OVERRIDE" ] && COMMON_ARGS+=(--num-gpu-blocks-override "$NUM_GPU_BLOCKS_OVERRIDE")
                 [ -n "$MAX_NUM_SEQS" ] && COMMON_ARGS+=(--max-num-seqs "$MAX_NUM_SEQS")
+                [ "$ENABLE_EP_WEIGHT_FILTER" = "1" ] && COMMON_ARGS+=(--enable-ep-weight-filter)
                 if [ "$ENABLE_XPROF" = "1" ]; then
                   COMMON_ARGS+=(
                     --profiler-config.profiler torch
@@ -850,17 +1850,28 @@ spec:
                 fi
 
                 if [ "$MODE" = "offload_cluster" ]; then
-                  COMMON_ARGS+=(--enable-prefix-caching --enable-chunked-prefill)
+                  COMMON_ARGS+=(--enable-chunked-prefill)
+                  if [ "$ENABLE_PREFIX_CACHING" = "1" ]; then
+                    COMMON_ARGS+=(--enable-prefix-caching)
+                  else
+                    COMMON_ARGS+=(--no-enable-prefix-caching)
+                  fi
                   case "$BACKEND" in
                     baseline) ;;
                     mooncake)
-                      PER_RANK_SEG_BYTES=$(( HOST_CACHE_GB * 1073741824 / TP_SIZE ))
-                      KV_CFG=$(printf '{"kv_connector":"TPUMooncakeOffloadingConnector","kv_connector_module_path":"vllm_torchtpu.offload.mooncake_connector","kv_role":"kv_both","kv_connector_extra_config":{"master_server_address":"%s:50051","metadata_server":"%s","protocol":"%s","global_segment_size":%d,"local_buffer_size":"%sMB","tent_connections":%s,"transfer_threads":%s,"local_hostname":"%s"}}' \
-                        "$MY_IP" "$RESOLVED_METADATA_SERVER" "$TENT_PROTOCOL" "$PER_RANK_SEG_BYTES" "$LOCAL_BUFFER_MB" "$TENT_CONNECTIONS" "$TRANSFER_THREADS" "$MY_IP")
+                      HOST_CACHE_BYTES=$(( HOST_CACHE_GB * 1073741824 ))
+                      if [ "$DP_SIZE" -gt 1 ]; then
+                        SEG_FIELD="\"host_segment_size\":${HOST_CACHE_BYTES}"
+                      else
+                        PER_RANK_SEG_BYTES=$(( HOST_CACHE_BYTES / TP_SIZE ))
+                        SEG_FIELD="\"global_segment_size\":${PER_RANK_SEG_BYTES}"
+                      fi
+                      KV_CFG=$(printf '{"kv_connector":"TPUMooncakeOffloadingConnector","kv_connector_module_path":"vllm_torchtpu.offload.mooncake_connector","kv_role":"kv_both","kv_connector_extra_config":{"master_server_address":"%s:50051","metadata_server":"%s","protocol":"%s",%s,"local_buffer_size":"%sMB","tent_connections":%s,"transfer_threads":%s,"local_hostname":"%s"}}' \
+                        "$MY_IP" "$RESOLVED_METADATA_SERVER" "$TENT_PROTOCOL" "$SEG_FIELD" "$LOCAL_BUFFER_MB" "$TENT_CONNECTIONS" "$TRANSFER_THREADS" "$MY_IP")
                       KV_ARGS=(--kv-transfer-config "$KV_CFG")
                       ;;
                     raiden)
-                      CPU_BYTES=$(( HOST_CACHE_GB * 1073741824 ))
+                      CPU_BYTES=$(( HOST_CACHE_GB * 1073741824 / DP_SIZE ))
                       KV_CFG=$(printf '{"kv_connector":"TPURaidenOffloadingConnector","kv_connector_module_path":"vllm_torchtpu.offload.raiden_connector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use":%d,"raiden_controller_port":27800,"raiden_job_name":"offload-pod-0","global_registry_address":"%s:50051","store_server_ip":"%s"}}' \
                         "$CPU_BYTES" "$MY_IP" "$MY_IP")
                       KV_ARGS=(--kv-transfer-config "$KV_CFG")
@@ -868,7 +1879,12 @@ spec:
                     *) echo "Unknown BACKEND=$BACKEND" >&2; exit 1 ;;
                   esac
                 elif [ "$MODE" = "disagg_1p1d" ]; then
-                  COMMON_ARGS+=(--no-enable-prefix-caching --async-scheduling --max-num-batched-tokens 8192)
+                  COMMON_ARGS+=(--async-scheduling --max-num-batched-tokens 8192)
+                  if [ "$ENABLE_PREFIX_CACHING" = "1" ]; then
+                    COMMON_ARGS+=(--enable-prefix-caching)
+                  else
+                    COMMON_ARGS+=(--no-enable-prefix-caching)
+                  fi
                   case "$BACKEND" in
                     mooncake)
                       KV_CFG=$(printf '{"kv_connector":"TPUMooncakeConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.mooncake_connector","kv_role":"kv_producer","kv_connector_extra_config":{"protocol":"%s","ctrl_port":27600,"tent_connections":%s,"transfer_threads":%s,"local_hostname":"%s"}}' \
@@ -877,8 +1893,7 @@ spec:
                       ;;
                     raiden)
                       export TPU_USE_RAIDEN_KV_CACHE_MANAGER=1
-                      export "${RAIDEN_ADMISSION_FLAG}=1"
-                      export VLLM_KV_CACHE_LAYOUT="${VLLM_KV_CACHE_LAYOUT:-HND}"
+                      [ -n "$RAIDEN_ADMISSION_FLAG" ] && export "${RAIDEN_ADMISSION_FLAG}=1"
                       export TPU_RAIDEN_RESHARD_IMPL="${TPU_RAIDEN_RESHARD_IMPL:-store}"
                       export TPU_RAIDEN_ADVERTISE_HOST="$MY_IP"
                       export TPU_RAIDEN_JOB_NAME="prefill"
@@ -888,46 +1903,68 @@ spec:
                       export TPU_RAIDEN_RESHARD_PORT_BASE="${TPU_RAIDEN_RESHARD_PORT_BASE:-27000}"
                       export TPU_RAIDEN_STORE_DISPATCH_PORT_BASE="${TPU_RAIDEN_STORE_DISPATCH_PORT_BASE:-27100}"
                       export TPU_KV_TRANSFER_PORT="${TPU_KV_TRANSFER_PORT:-9100}"
-                      KV_ARGS=(--kv-transfer-config '{"kv_connector":"TPURaidenConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_connector","kv_role":"kv_producer","kv_port":14579}')
+                      if [ "$DCP_SIZE" -gt 1 ]; then
+                        RAIDEN_P2P_EXTRA_FIELD=$(printf ',"kv_connector_extra_config":{"destination_decode_context_parallel_size":%d,"destination_cp_kv_cache_interleave_size":%d}' \
+                          "$DCP_SIZE" "$CP_INTERLEAVE_SIZE")
+                      else
+                        RAIDEN_P2P_EXTRA_FIELD=""
+                      fi
+                      KV_CFG=$(printf '{"kv_connector":"TPURaidenConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_connector","kv_role":"kv_producer","kv_port":14579%s}' "$RAIDEN_P2P_EXTRA_FIELD")
+                      KV_ARGS=(--kv-transfer-config "$KV_CFG")
                       ;;
                     *) echo "Unknown BACKEND=$BACKEND for disagg_1p1d" >&2; exit 1 ;;
                   esac
                 elif [ "$MODE" = "xpyd_multi" ]; then
-                  export VLLM_KV_CACHE_LAYOUT="${VLLM_KV_CACHE_LAYOUT:-HND}"
                   export USE_MOE_SPARSE_CORE="$USE_MOE_SPARSE_CORE_CFG"
                   export TPU_RAGGED_GATHER_REDUCE_IMPL="${TPU_RAGGED_GATHER_REDUCE_IMPL:-fallback}"
                   export TPU_RAGGED_GATHER_IMPL="${TPU_RAGGED_GATHER_IMPL:-fallback}"
                   export VLLM_XLA_CHECK_RECOMPILATION=0
                   export LIBTPU_INIT_ARGS="${LIBTPU_INIT_ARGS:-} --xla_tpu_scoped_vmem_limit_kib=65536"
-                  COMP_CFG=$(printf '{"backend":"vllm_torchtpu.compilation.tpu_compiler.TpuCompilerAdaptor","compile_sizes":[%s],"inductor_compile_config":{"enable_auto_functionalized_v2":false,"size_asserts":false,"alignment_asserts":false,"scalar_asserts":false}}' "$PREFILL_COMPILE_SIZES")
                   COMMON_ARGS+=(
-                    --trust-remote-code
-                    --enable-expert-parallel
                     --disable-custom-all-reduce
-                    --language-model-only
-                    --no-disable-hybrid-kv-cache-manager
-                    --mamba-cache-mode align
                     --prefix-cache-retention-interval 0
-                    --enable-prefix-caching
                     --no-async-scheduling
                     --enable-prompt-tokens-details
                     --no-enable-log-requests
                     --max-num-batched-tokens "$PREFILL_MAX_NUM_BATCHED_TOKENS"
-                    --compilation-config "$COMP_CFG"
                   )
+                  if [ "$ENABLE_PREFIX_CACHING" = "1" ]; then
+                    COMMON_ARGS+=(--enable-prefix-caching)
+                  else
+                    COMMON_ARGS+=(--no-enable-prefix-caching)
+                  fi
+                  case "${PREFILL_COMPILE_SIZES,,}" in
+                    ""|none|auto) ;;
+                    *)
+                      COMP_CFG=$(printf '{"backend":"vllm_torchtpu.compilation.tpu_compiler.TpuCompilerAdaptor","compile_sizes":[%s],"inductor_compile_config":{"enable_auto_functionalized_v2":false,"size_asserts":false,"alignment_asserts":false,"scalar_asserts":false}}' "$PREFILL_COMPILE_SIZES")
+                      COMMON_ARGS+=(--compilation-config "$COMP_CFG")
+                      ;;
+                  esac
+                  [ "$ENABLE_EXPERT_PARALLEL" = "1" ] && COMMON_ARGS+=(--enable-expert-parallel)
+                  [ "$LANGUAGE_MODEL_ONLY" = "1" ] && COMMON_ARGS+=(--language-model-only)
+                  if [ "$ENABLE_HYBRID_KV_CACHE" = "1" ]; then
+                    COMMON_ARGS+=(--no-disable-hybrid-kv-cache-manager)
+                    [ -n "$MAMBA_CACHE_MODE" ] && COMMON_ARGS+=(--mamba-cache-mode "$MAMBA_CACHE_MODE")
+                  fi
                   case "$BACKEND" in
                     mooncake)
-                      PER_RANK_SEG_BYTES=$(( HOST_CACHE_GB * 1073741824 / TP_SIZE ))
+                      HOST_CACHE_BYTES=$(( HOST_CACHE_GB * 1073741824 ))
+                      if [ "$DP_SIZE" -gt 1 ]; then
+                        SEG_FIELD="\"host_segment_size\":${HOST_CACHE_BYTES}"
+                      else
+                        PER_RANK_SEG_BYTES=$(( HOST_CACHE_BYTES / TP_SIZE ))
+                        SEG_FIELD="\"global_segment_size\":${PER_RANK_SEG_BYTES}"
+                      fi
                       P2P_EXTRA=$(printf '{"protocol":"%s","ctrl_port":27600,"tent_connections":%s,"transfer_threads":%s,"local_hostname":"%s"}' \
                         "$TENT_PROTOCOL" "$TENT_CONNECTIONS" "$TRANSFER_THREADS" "$MY_IP")
-                      KV_CFG=$(printf '{"kv_connector":"TPUMultiConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"TPUMooncakeConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.mooncake_connector","kv_role":"kv_producer","kv_connector_extra_config":%s},{"kv_connector":"TPUMooncakeOffloadingConnector","kv_connector_module_path":"vllm_torchtpu.offload.mooncake_connector","kv_role":"kv_both","kv_connector_extra_config":{"master_server_address":"%s:50051","metadata_server":"%s","protocol":"%s","global_segment_size":%d,"local_buffer_size":"%sMB","tent_connections":%s,"transfer_threads":%s,"local_hostname":"%s"}}]}}' \
-                        "$P2P_EXTRA" "$MY_IP" "$RESOLVED_METADATA_SERVER" "$TENT_PROTOCOL" "$PER_RANK_SEG_BYTES" "$LOCAL_BUFFER_MB" "$TENT_CONNECTIONS" "$TRANSFER_THREADS" "$MY_IP")
+                      KV_CFG=$(printf '{"kv_connector":"TPUMultiConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"TPUMooncakeConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.mooncake_connector","kv_role":"kv_producer","kv_connector_extra_config":%s},{"kv_connector":"TPUMooncakeOffloadingConnector","kv_connector_module_path":"vllm_torchtpu.offload.mooncake_connector","kv_role":"kv_both","kv_connector_extra_config":{"master_server_address":"%s:50051","metadata_server":"%s","protocol":"%s",%s,"local_buffer_size":"%sMB","tent_connections":%s,"transfer_threads":%s,"local_hostname":"%s"}}]}}' \
+                        "$P2P_EXTRA" "$MY_IP" "$RESOLVED_METADATA_SERVER" "$TENT_PROTOCOL" "$SEG_FIELD" "$LOCAL_BUFFER_MB" "$TENT_CONNECTIONS" "$TRANSFER_THREADS" "$MY_IP")
                       KV_ARGS=(--kv-transfer-config "$KV_CFG")
                       ;;
                     raiden_local|raiden_global)
                       export RAIDEN_DISABLE_SINGLETON_WORKER=1
                       export TPU_USE_RAIDEN_KV_CACHE_MANAGER=1
-                      export "${RAIDEN_ADMISSION_FLAG}=1"
+                      [ -n "$RAIDEN_ADMISSION_FLAG" ] && export "${RAIDEN_ADMISSION_FLAG}=1"
                       export TPU_RAIDEN_RESHARD_IMPL="${TPU_RAIDEN_RESHARD_IMPL:-store}"
                       export TPU_RAIDEN_ADVERTISE_HOST="$MY_IP"
                       export TPU_RAIDEN_JOB_NAME="prefill"
@@ -941,7 +1978,7 @@ spec:
                       export TPU_HMA_MIN_DONE_RECVING_BATCH=1 TPU_HMA_MAX_DONE_RECVING_BATCH=1
                       export TPU_HMA_MAX_INFLIGHT_D2H_SENDS=1 TPU_HMA_MAX_INFLIGHT_PULLS=8
                       export TPU_MAX_HOST_KV_BUFFER_SIZE=64 TPU_P2P_WAIT_PULL_TIMEOUT=600
-                      CPU_BYTES=$(( HOST_CACHE_GB * 1073741824 ))
+                      CPU_BYTES=$(( HOST_CACHE_GB * 1073741824 / DP_SIZE ))
                       if [ "$BACKEND" = "raiden_global" ]; then
                         OFFLOAD_EXTRA=$(printf '{"cpu_bytes_to_use":%d,"raiden_controller_port":27800,"raiden_job_name":"offload-prefill-0","global_registry_address":"%s:50051","store_server_ip":"%s","kv_pool_group":"%s"}' \
                           "$CPU_BYTES" "$MY_IP" "$MY_IP" "$KV_POOL_GROUP")
@@ -949,8 +1986,14 @@ spec:
                         OFFLOAD_EXTRA=$(printf '{"cpu_bytes_to_use":%d,"raiden_controller_port":27800,"raiden_job_name":"offload-prefill-0"}' \
                           "$CPU_BYTES")
                       fi
-                      KV_CFG=$(printf '{"kv_connector":"TPUMultiConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"TPURaidenConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_connector","kv_role":"kv_producer","kv_port":14579},{"kv_connector":"TPURaidenOffloadingConnector","kv_connector_module_path":"vllm_torchtpu.offload.raiden_connector","kv_role":"kv_both","kv_connector_extra_config":%s}]}}' \
-                        "$OFFLOAD_EXTRA")
+                      if [ "$DCP_SIZE" -gt 1 ]; then
+                        RAIDEN_P2P_EXTRA_FIELD=$(printf ',"kv_connector_extra_config":{"destination_decode_context_parallel_size":%d,"destination_cp_kv_cache_interleave_size":%d}' \
+                          "$DCP_SIZE" "$CP_INTERLEAVE_SIZE")
+                      else
+                        RAIDEN_P2P_EXTRA_FIELD=""
+                      fi
+                      KV_CFG=$(printf '{"kv_connector":"TPUMultiConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"TPURaidenConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_connector","kv_role":"kv_producer","kv_port":14579%s},{"kv_connector":"TPURaidenOffloadingConnector","kv_connector_module_path":"vllm_torchtpu.offload.raiden_connector","kv_role":"kv_both","kv_connector_extra_config":%s}]}}' \
+                        "$RAIDEN_P2P_EXTRA_FIELD" "$OFFLOAD_EXTRA")
                       KV_ARGS=(--kv-transfer-config "$KV_CFG")
                       ;;
                     *) echo "Unknown BACKEND=$BACKEND for xpyd_multi (expected mooncake, raiden_local, or raiden_global)" >&2; exit 1 ;;
@@ -959,15 +2002,16 @@ spec:
                   echo "Unknown MODE=$MODE" >&2; exit 1
                 fi
 
-                echo "[initiator] starting vllm serve mode=$MODE backend=$BACKEND ip=$MY_IP"
+                echo "[initiator] starting vllm serve mode=$MODE backend=$BACKEND tp=$TP_SIZE dp=$DP_SIZE ip=$MY_IP model=$MODEL_ARG served=$SERVED_MODEL_NAME"
                 # shellcheck disable=SC2086
-                vllm serve "${COMMON_ARGS[@]}" "${KV_ARGS[@]}" $VLLM_EXTRA_ARGS \
+                vllm serve "${COMMON_ARGS[@]}" "${KV_ARGS[@]}" $VLLM_EXTRA_ARGS $EXTRA_SERVE_ARGS \
                   >"$OUT/vllm_initiator.log" 2>&1 &
                 VLLM_PID=$!
                 BG_PIDS+=("$VLLM_PID")
 
                 # 3. Wait for local vLLM and all peer vLLM pods to become healthy.
                 wait_health "http://127.0.0.1:8400/health" "$VLLM_PID" "$OUT/vllm_initiator.log"
+                sync_init_xla_cache
                 PEER_HOSTS=()
                 PREFILL_HOSTS=("127.0.0.1")
                 PREFILL_PORTS=(8400)
@@ -1025,10 +2069,12 @@ spec:
                     BENCH_ARGS="--scenarios ${SCENARIOS:-shared_prefix_offload,multiturn_chat,fast25_conversation,fast25_toolagent} --num-prefixes 8 --prefix-tokens 8192 --suffix-tokens 128 --output-tokens 128 --num-prompts 80 --qps ${QPS}"
                   fi
                 else
-                  python3 "$B/vllm_bench/toy_proxy_server.py" \
+                  python3 "$B/vllm_bench/disagg_proxy.py" \
                     --host 0.0.0.0 --port 8000 \
                     --prefiller-hosts "${PREFILL_HOSTS[@]}" --prefiller-ports "${PREFILL_PORTS[@]}" \
                     --decoder-hosts "${DECODE_HOSTS[@]}" --decoder-ports "${DECODE_PORTS[@]}" \
+                    --prefill-routing "$PREFILL_ROUTING" \
+                    --prefix-hash-chars "$PREFIX_HASH_CHARS" \
                     --decode-routing "$DECODE_ROUTING" \
                     >"$OUT/proxy.log" 2>&1 &
                   BG_PIDS+=($!)
@@ -1039,13 +2085,22 @@ spec:
                   )
                   if [ "$MODE" = "xpyd_multi" ]; then
                     if [ -z "$BENCH_ARGS" ]; then
-                      SCALED_PROMPTS=$(( 120 + 120 * NUM_PREFILL ))
-                      SCALED_CONC=$(( 8 * NUM_PREFILL ))
-                      BENCH_ARGS="--scenarios ${SCENARIOS:-shared_prefix_offload} --prefix-order uniform_random --num-prefixes 120 --prefix-tokens 9216 --suffix-tokens 128 --output-tokens 128 --num-prompts ${SCALED_PROMPTS} --max-concurrency ${SCALED_CONC} --qps ${QPS} --ttft-slo-ms 2000 --tpot-slo-ms 50"
+                      EFF_NUM_PREFIXES="${NUM_PREFIXES:-120}"
+                      EFF_PREFIX_TOKENS="${PREFIX_TOKENS:-9216}"
+                      EFF_PREFIX_ORDER="${PREFIX_ORDER:-uniform_random}"
+                      EFF_NUM_PROMPTS="${NUM_PROMPTS:-$(( EFF_NUM_PREFIXES + 120 * NUM_PREFILL ))}"
+                      EFF_MAX_CONC="${MAX_CONCURRENCY:-$(( 8 * NUM_PREFILL ))}"
+                      SWEEP_FLAG=""
+                      [ -n "$QPS_SWEEP" ] && SWEEP_FLAG="--qps-sweep ${QPS_SWEEP}"
+                      [ -n "$PROMPTS_PER_QPS" ] && SWEEP_FLAG="${SWEEP_FLAG} --prompts-per-qps ${PROMPTS_PER_QPS}"
+                      BENCH_ARGS="--scenarios ${SCENARIOS:-shared_prefix_offload} --prefix-order ${EFF_PREFIX_ORDER} --num-prefixes ${EFF_NUM_PREFIXES} --prefix-tokens ${EFF_PREFIX_TOKENS} --suffix-tokens ${SUFFIX_TOKENS} --output-tokens ${OUTPUT_TOKENS} --num-prompts ${EFF_NUM_PROMPTS} --max-concurrency ${EFF_MAX_CONC} --qps ${QPS} ${SWEEP_FLAG} --ttft-slo-ms ${TTFT_SLO_MS} --tpot-slo-ms ${TPOT_SLO_MS}"
                     fi
                   else
                     if [ -z "$BENCH_ARGS" ]; then
-                      BENCH_ARGS="--scenarios ${SCENARIOS:-disagg_slo_sweep} --prefix-tokens 4096 --output-tokens 128 --num-prompts 48 --qps-sweep 1,2,4"
+                      EFF_PREFIX_TOKENS="${PREFIX_TOKENS:-4096}"
+                      EFF_NUM_PROMPTS="${NUM_PROMPTS:-48}"
+                      EFF_SWEEP="${QPS_SWEEP:-1,2,4}"
+                      BENCH_ARGS="--scenarios ${SCENARIOS:-disagg_slo_sweep} --prefix-tokens ${EFF_PREFIX_TOKENS} --output-tokens ${OUTPUT_TOKENS} --num-prompts ${EFF_NUM_PROMPTS} --qps-sweep ${EFF_SWEEP}"
                     fi
                   fi
                 fi
@@ -1072,20 +2127,42 @@ spec:
                 fi
 
                 # 5. Execute Tier 3 serving benchmark harness and persist metrics.
-                # shellcheck disable=SC2086
-                python3 "$B/vllm_bench/serve_bench.py" \
-                  --mode run \
-                  --endpoint "http://127.0.0.1:8000" \
-                  --metrics-endpoints "$METRICS_EPS" \
-                  "${SPLIT_METRICS_ARGS[@]}" \
-                  --model "$MODEL" \
-                  --label "$BENCH_LABEL" \
-                  --trace-dir "$B/traces" \
-                  --output-json "$OUT_JSON" \
-                  "${COHERENCE_ARGS[@]}" \
-                  "${PROFILE_BENCH_ARGS[@]}" \
-                  $BENCH_ARGS \
-                  | tee "$OUT/bench.log"
+                if [ "$WORKLOAD_DRIVER" = "agentic" ]; then
+                  if [ -z "$AGENTIC_ARGS" ]; then
+                    AGENTIC_ARGS="--num-groups 8 -g 4 --initial-prompt-len-min 4096 --initial-prompt-len-max 8192 --turns-min 3 --turns-max 5 --output-len-min 128 --output-len-max 256 --env-len-min 64 --env-len-max 128 --tool-time-min 0.5 --tool-time-max 2.0 --concurrency 4"
+                  fi
+                  # shellcheck disable=SC2086
+                  python3 "$B/vllm_bench/run_agentic_bench.py" \
+                    --endpoint "http://127.0.0.1:8000" \
+                    --metrics-endpoints "$METRICS_EPS" \
+                    "${SPLIT_METRICS_ARGS[@]}" \
+                    --model "$SERVED_MODEL_NAME" \
+                    --model-path-or-id "$TOKENIZER_PATH" \
+                    --label "$BENCH_LABEL" \
+                    --trajectory-file "$OUT/agentic_trajectories.jsonl" \
+                    --output-json "$OUT_JSON" \
+                    --ttft-slo-ms "$TTFT_SLO_MS" \
+                    --tpot-slo-ms "$TPOT_SLO_MS" \
+                    "${COHERENCE_ARGS[@]}" \
+                    $AGENTIC_ARGS \
+                    | tee "$OUT/bench.log"
+                else
+                  # shellcheck disable=SC2086
+                  python3 "$B/vllm_bench/serve_bench.py" \
+                    --mode run \
+                    --endpoint "http://127.0.0.1:8000" \
+                    --metrics-endpoints "$METRICS_EPS" \
+                    "${SPLIT_METRICS_ARGS[@]}" \
+                    --model "$SERVED_MODEL_NAME" \
+                    --label "$BENCH_LABEL" \
+                    --trace-dir "$B/traces" \
+                    --output-json "$OUT_JSON" \
+                    "${COHERENCE_ARGS[@]}" \
+                    "${PROFILE_BENCH_ARGS[@]}" \
+                    $BENCH_ARGS \
+                    | tee "$OUT/bench.log"
+                fi
+                sync_init_xla_cache
 
                 if [ "$ENABLE_XPROF" = "1" ]; then
                   echo "=== Persisting XProf traces to GCS ($OUT/xprof_initiator & $OUT/xprof_peer_*) ==="
